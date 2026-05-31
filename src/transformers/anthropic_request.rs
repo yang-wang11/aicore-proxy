@@ -142,12 +142,12 @@ mod tests {
     #[test]
     fn rejects_non_object_body() {
         let err = transform(b"[1,2,3]", "v").unwrap_err();
-        matches!(err, TransformError::NotAnObject);
+        assert!(matches!(err, TransformError::NotAnObject));
     }
 
     #[test]
     fn rejects_invalid_json() {
         let err = transform(b"not json", "v").unwrap_err();
-        matches!(err, TransformError::Parse(_));
+        assert!(matches!(err, TransformError::Parse(_)));
     }
 }

@@ -6,10 +6,19 @@ pub mod stages;
 use crate::context::Context;
 use crate::error::Error;
 use async_trait::async_trait;
+use axum::body::Body;
 use axum::response::Response;
 use std::sync::Arc;
 
 pub use stage::{PipelineState, RequestEnvelope, Stage};
+
+use crate::pipeline::stage::PipelineState as PS;
+use crate::pipeline::stages::{
+    forward::{forward_non_streaming, forward_streaming},
+    map_and_resolve::MapAndResolve,
+    transform_request::TransformRequest,
+    validate::Validate,
+};
 
 #[async_trait]
 pub trait Pipeline: Send + Sync {
@@ -44,4 +53,75 @@ impl Pipelines {
             models: Arc::new(NopPipeline),
         })
     }
+
+    /// Returns a fully wired `Pipelines` with real implementations.
+    pub fn production() -> Arc<Self> {
+        Arc::new(Self {
+            openai_chat: Arc::new(OpenAiChatPipeline),
+            anthropic_messages: Arc::new(AnthropicMessagesPipeline),
+            models: Arc::new(ModelsPipeline),
+        })
+    }
 }
+
+// ---------- concrete pipeline impls ----------
+
+pub struct OpenAiChatPipeline;
+
+#[async_trait]
+impl Pipeline for OpenAiChatPipeline {
+    async fn handle(&self, ctx: &Context, env: RequestEnvelope) -> Result<Response, Error> {
+        let mut state = PS::default();
+        Validate.run(ctx, &env, &mut state).await?;
+        MapAndResolve.run(ctx, &env, &mut state).await?;
+        if state.stream {
+            forward_streaming(ctx, &env, &mut state).await
+        } else {
+            forward_non_streaming(ctx, &env, &mut state).await
+        }
+    }
+}
+
+pub struct AnthropicMessagesPipeline;
+
+#[async_trait]
+impl Pipeline for AnthropicMessagesPipeline {
+    async fn handle(&self, ctx: &Context, env: RequestEnvelope) -> Result<Response, Error> {
+        let mut state = PS::default();
+        Validate.run(ctx, &env, &mut state).await?;
+        MapAndResolve.run(ctx, &env, &mut state).await?;
+        TransformRequest.run(ctx, &env, &mut state).await?;
+        if state.stream {
+            forward_streaming(ctx, &env, &mut state).await
+        } else {
+            forward_non_streaming(ctx, &env, &mut state).await
+        }
+    }
+}
+
+pub struct ModelsPipeline;
+
+#[async_trait]
+impl Pipeline for ModelsPipeline {
+    async fn handle(&self, ctx: &Context, _env: RequestEnvelope) -> Result<Response, Error> {
+        // Reads the live catalog snapshot, returns a flat list.
+        let snap = ctx.catalog.load_full();
+        let entries = snap.entries();
+        let body = serde_json::json!({
+            "object": "list",
+            "data": entries.iter().map(|e| serde_json::json!({
+                "id": e.model.as_str(),
+                "object": "model",
+                "deployment_id": e.deployment_id.as_str(),
+                "responses_framing": null,
+            })).collect::<Vec<_>>(),
+        });
+        let bytes = serde_json::to_vec(&body).map_err(|e| Error::Internal(e.to_string()))?;
+        Response::builder()
+            .status(200)
+            .header("Content-Type", "application/json")
+            .body(Body::from(bytes))
+            .map_err(|e| Error::Internal(e.to_string()))
+    }
+}
+

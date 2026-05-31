@@ -38,6 +38,8 @@ pub struct Config {
     pub openai_path_template: String,
     #[serde(default = "Defaults::anthropic_path_template")]
     pub anthropic_path_template: String,
+    #[serde(default = "Defaults::anthropic_streaming_path_template")]
+    pub anthropic_streaming_path_template: String,
     #[serde(default = "Defaults::ai_resource_group")]
     pub ai_resource_group: String,
     #[serde(default = "Defaults::anthropic_version")]
@@ -116,6 +118,9 @@ impl Defaults {
     pub fn anthropic_path_template() -> String {
         "/v2/inference/deployments/{deployment_id}/invoke".into()
     }
+    pub fn anthropic_streaming_path_template() -> String {
+        "/v2/inference/deployments/{deployment_id}/invoke-with-response-stream".into()
+    }
     pub fn ai_resource_group() -> String {
         "default".into()
     }
@@ -188,6 +193,7 @@ impl Config {
                         "API_KEYS",
                         "AICORE_OPENAI_PATH_TEMPLATE",
                         "AICORE_ANTHROPIC_PATH_TEMPLATE",
+                        "AICORE_ANTHROPIC_STREAMING_PATH_TEMPLATE",
                         "AICORE_AI_RESOURCE_GROUP",
                         "AICORE_ANTHROPIC_VERSION",
                         "CATALOG_REFRESH_INTERVAL_MS",
@@ -203,6 +209,9 @@ impl Config {
                     .map(|key| match key.as_str() {
                         "AICORE_OPENAI_PATH_TEMPLATE" => "openai_path_template".into(),
                         "AICORE_ANTHROPIC_PATH_TEMPLATE" => "anthropic_path_template".into(),
+                        "AICORE_ANTHROPIC_STREAMING_PATH_TEMPLATE" => {
+                            "anthropic_streaming_path_template".into()
+                        }
                         "AICORE_AI_RESOURCE_GROUP" => "ai_resource_group".into(),
                         "AICORE_ANTHROPIC_VERSION" => "anthropic_version".into(),
                         other => other.to_lowercase().into(),
@@ -259,6 +268,7 @@ impl Config {
             api_keys: ApiKeyPool::empty(),
             openai_path_template: Defaults::openai_path_template(),
             anthropic_path_template: Defaults::anthropic_path_template(),
+            anthropic_streaming_path_template: Defaults::anthropic_streaming_path_template(),
             ai_resource_group: Defaults::ai_resource_group(),
             anthropic_version: Defaults::anthropic_version(),
             catalog_refresh_interval_ms: Defaults::catalog_refresh_interval_ms(),
@@ -402,6 +412,45 @@ mod tests {
         assert_eq!(cfg.backoff_base_ms, 100);
         assert_eq!(cfg.backoff_max_ms, 5_000);
         assert_eq!(cfg.model_mapper_rules_path, "/tmp/rules.json");
+    }
+
+    #[test]
+    fn anthropic_streaming_default_uses_response_stream_suffix() {
+        assert_eq!(
+            Defaults::anthropic_streaming_path_template(),
+            "/v2/inference/deployments/{deployment_id}/invoke-with-response-stream"
+        );
+    }
+
+    #[test]
+    fn config_loads_anthropic_streaming_template_override() {
+        let _guard = lock_env();
+        std::env::set_var("AICORE_AUTH_URL", "https://auth.example/oauth/token");
+        std::env::set_var("AICORE_BASE_URL", "https://api.example");
+        std::env::set_var("AICORE_CLIENT_ID", "id");
+        std::env::set_var("AICORE_CLIENT_SECRET", "secret");
+        std::env::set_var(
+            "AICORE_OPENAI_PATH_TEMPLATE",
+            "/v2/inference/deployments/{deployment_id}/chat/completions",
+        );
+        std::env::set_var(
+            "AICORE_ANTHROPIC_PATH_TEMPLATE",
+            "/v2/inference/deployments/{deployment_id}/invoke",
+        );
+        std::env::set_var(
+            "AICORE_ANTHROPIC_STREAMING_PATH_TEMPLATE",
+            "/custom/stream/{deployment_id}",
+        );
+        std::env::set_var("AICORE_AI_RESOURCE_GROUP", "default");
+        std::env::set_var("MODEL_MAPPER_RULES_PATH", "/tmp/rules.json");
+        std::env::remove_var("API_KEYS");
+        std::env::remove_var("AICORE_BINDING_SECRET");
+
+        let cfg = Config::from_env().expect("load");
+        assert_eq!(
+            cfg.anthropic_streaming_path_template,
+            "/custom/stream/{deployment_id}"
+        );
     }
 
     #[test]

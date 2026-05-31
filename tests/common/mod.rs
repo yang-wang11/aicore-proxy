@@ -43,6 +43,10 @@ pub async fn spawn_app(rules_json: &str) -> TestApp {
         "AICORE_ANTHROPIC_PATH_TEMPLATE",
         "/v2/inference/deployments/{deployment_id}/invoke",
     );
+    std::env::set_var(
+        "AICORE_ANTHROPIC_STREAMING_PATH_TEMPLATE",
+        "/v2/inference/deployments/{deployment_id}/invoke-with-response-stream",
+    );
     // API_KEYS must be JSON array of key objects.
     std::env::set_var("API_KEYS", r#"[{"key":"test-key","label":"test"}]"#);
     std::env::set_var(

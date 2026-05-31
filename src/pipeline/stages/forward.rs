@@ -89,9 +89,10 @@ async fn send_one_attempt(
     state: &PipelineState,
     deployment: &DeploymentId,
 ) -> Result<reqwest::Response, AttemptError> {
-    let template = match env.flavor {
-        ApiFlavor::OpenAi => &ctx.config.openai_path_template,
-        ApiFlavor::Anthropic => &ctx.config.anthropic_path_template,
+    let template = match (env.flavor, state.stream) {
+        (ApiFlavor::OpenAi, _) => &ctx.config.openai_path_template,
+        (ApiFlavor::Anthropic, false) => &ctx.config.anthropic_path_template,
+        (ApiFlavor::Anthropic, true) => &ctx.config.anthropic_streaming_path_template,
     };
     let url = build_url(template, deployment, ctx.config.aicore.base_url.as_str());
     let body = state

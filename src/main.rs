@@ -1,6 +1,6 @@
 use aicore_proxy::config::Config;
+use aicore_proxy::context::Context;
 use aicore_proxy::routing::build_router;
-use aicore_proxy::state::AppState;
 use aicore_proxy::upstream::{build_http_client, TokenRefresher};
 use arc_swap::ArcSwap;
 use std::net::SocketAddr;
@@ -74,7 +74,7 @@ async fn run(cfg: Config) -> Result<(), ()> {
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let refresher_handle = tokio::spawn(token_refresher.run(tokens.clone(), shutdown_rx));
 
-    let state = AppState {
+    let state = Context {
         api_keys: cfg.api_keys.clone(),
         upstream: http,
         tokens,

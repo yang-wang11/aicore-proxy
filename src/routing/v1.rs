@@ -76,7 +76,13 @@ fn envelope(
 async fn openai_chat(State(ctx): State<Context>, req: Request) -> Result<Response, Error> {
     let (parts, body) = req.into_parts();
     let bytes = read_body_bytes(body, ApiFlavor::OpenAi).await?;
-    let env = envelope(ApiFlavor::OpenAi, RouteKind::OpenAiChat, parts.headers, bytes, &ctx);
+    let env = envelope(
+        ApiFlavor::OpenAi,
+        RouteKind::OpenAiChat,
+        parts.headers,
+        bytes,
+        &ctx,
+    );
     let pipe: Arc<dyn Pipeline> = ctx.pipelines.openai_chat.clone();
     pipe.handle(&ctx, env).await
 }

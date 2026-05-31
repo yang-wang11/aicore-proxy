@@ -124,4 +124,3 @@ impl Pipeline for ModelsPipeline {
             .map_err(|e| Error::Internal(e.to_string()))
     }
 }
-

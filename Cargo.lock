@@ -22,6 +22,7 @@ dependencies = [
  "figment",
  "futures",
  "http",
+ "http-body-util",
  "insta",
  "reqwest",
  "serde",

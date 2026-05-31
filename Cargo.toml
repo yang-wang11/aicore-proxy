@@ -1,0 +1,45 @@
+[package]
+name = "aicore-proxy"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.83"
+
+[lib]
+name = "aicore_proxy"
+path = "src/lib.rs"
+
+[[bin]]
+name = "aicore-proxy"
+path = "src/main.rs"
+
+[dependencies]
+axum = { version = "0.7", features = ["macros", "tokio", "http2"] }
+tokio = { version = "1.40", features = ["full"] }
+tower = "0.5"
+tower-http = { version = "0.6", features = ["trace", "cors", "limit"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream", "http2"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = { version = "1.0", features = ["raw_value"] }
+thiserror = "1.0"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json", "fmt"] }
+arc-swap = "1.7"
+figment = { version = "0.10", features = ["env", "json"] }
+dotenvy = "0.15"
+http = "1.1"
+bytes = "1.7"
+futures = "0.3"
+subtle = "2.6"
+url = "2.5"
+
+[dev-dependencies]
+wiremock = "0.6"
+tokio = { version = "1.40", features = ["macros", "rt-multi-thread", "test-util"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+serde_json = "1.0"
+insta = { version = "1.40", features = ["json"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

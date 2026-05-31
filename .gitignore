@@ -1,0 +1,6 @@
+/target
+**/*.rs.bk
+.env
+.env.local
+*.swp
+.DS_Store

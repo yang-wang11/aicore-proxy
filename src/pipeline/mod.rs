@@ -1,6 +1,7 @@
 //! Request pipeline: composed Stages run before a terminal Forward.
 
 pub mod stage;
+pub mod stages;
 
 use crate::context::Context;
 use crate::error::Error;

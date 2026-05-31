@@ -110,7 +110,8 @@ impl Defaults {
         "default".into()
     }
     pub fn openai_path_template() -> String {
-        "/v2/inference/deployments/{deployment_id}/chat/completions".into()
+        "/v2/inference/deployments/{deployment_id}/chat/completions?api-version=2024-12-01-preview"
+            .into()
     }
     pub fn anthropic_path_template() -> String {
         "/v2/inference/deployments/{deployment_id}/invoke".into()
@@ -345,6 +346,14 @@ mod tests {
         static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
         let lock = LOCK.get_or_init(|| Mutex::new(()));
         lock.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    #[test]
+    fn openai_default_template_carries_api_version() {
+        assert_eq!(
+            Defaults::openai_path_template(),
+            "/v2/inference/deployments/{deployment_id}/chat/completions?api-version=2024-12-01-preview"
+        );
     }
 
     #[test]

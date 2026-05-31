@@ -22,6 +22,26 @@ name = "binary_smoke"
 path = "tests/binary_smoke.rs"
 required-features = ["test-helpers"]
 
+[[test]]
+name = "openai_chat"
+path = "tests/openai_chat.rs"
+
+[[test]]
+name = "anthropic_messages"
+path = "tests/anthropic_messages.rs"
+
+[[test]]
+name = "models_endpoint"
+path = "tests/models_endpoint.rs"
+
+[[test]]
+name = "pipeline_errors"
+path = "tests/pipeline_errors.rs"
+
+[[test]]
+name = "e2e_smoke"
+path = "tests/e2e_smoke.rs"
+
 [dependencies]
 axum = { version = "0.7", features = ["macros", "tokio", "http2"] }
 tokio = { version = "1.40", features = ["full"] }
@@ -54,6 +74,8 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"
 serde_json = "1.0"
 insta = { version = "1.40", features = ["json"] }
 tempfile = "3"
+serial_test = "3"
+futures = "0.3"
 
 [features]
 test-helpers = []

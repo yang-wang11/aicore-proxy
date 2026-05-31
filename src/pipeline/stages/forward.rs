@@ -18,10 +18,7 @@ use tracing::warn;
 pub struct Forward;
 
 pub(crate) fn is_retryable(status: StatusCode) -> bool {
-    matches!(
-        status.as_u16(),
-        408 | 425 | 429 | 500 | 502 | 503 | 504
-    )
+    matches!(status.as_u16(), 408 | 425 | 429 | 500 | 502 | 503 | 504)
 }
 
 pub(crate) fn now_ms() -> u64 {
@@ -336,11 +333,16 @@ fn build_streaming_response(
         match flavor {
             ApiFlavor::OpenAi => upstream
                 .map(|r| r.map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e)))
+                .filter(|item| {
+                    futures::future::ready(match item {
+                        Ok(b) => !b.is_empty(),
+                        Err(_) => true,
+                    })
+                })
                 .boxed(),
             ApiFlavor::Anthropic => {
-                let reframer = std::sync::Arc::new(tokio::sync::Mutex::new(
-                    AnthropicReframer::new(),
-                ));
+                let reframer =
+                    std::sync::Arc::new(tokio::sync::Mutex::new(AnthropicReframer::new()));
                 let reframer_for_flush = reframer.clone();
                 let mapped = upstream.then(move |chunk_res| {
                     let reframer = reframer.clone();
@@ -350,9 +352,7 @@ fn build_streaming_response(
                                 let mut g = reframer.lock().await;
                                 Ok(g.push(&chunk))
                             }
-                            Err(e) => {
-                                Err(std::io::Error::new(std::io::ErrorKind::Other, e))
-                            }
+                            Err(e) => Err(std::io::Error::new(std::io::ErrorKind::Other, e)),
                         }
                     }
                 });
@@ -361,7 +361,18 @@ fn build_streaming_response(
                     let mut g = reframer_for_flush.lock().await;
                     Ok(g.flush())
                 });
-                mapped.chain(tail).boxed()
+                // Filter out empty Bytes: a zero-length chunk in HTTP/1.1
+                // chunked encoding signals end-of-body, which would prematurely
+                // terminate the response when the reframer hasn't emitted yet.
+                mapped
+                    .chain(tail)
+                    .filter(|item| {
+                        futures::future::ready(match item {
+                            Ok(b) => !b.is_empty(),
+                            Err(_) => true,
+                        })
+                    })
+                    .boxed()
             }
         };
 

@@ -29,7 +29,10 @@ pub struct Config {
     pub token_safety_buffer_ms: u64,
     #[serde(default = "Defaults::ai_client_type")]
     pub ai_client_type: String,
-    #[serde(deserialize_with = "deserialize_api_keys", default = "ApiKeyPool::empty")]
+    #[serde(
+        deserialize_with = "deserialize_api_keys",
+        default = "ApiKeyPool::empty"
+    )]
     pub api_keys: ApiKeyPool,
 }
 
@@ -50,16 +53,36 @@ pub struct AicoreConfig {
 pub struct Defaults;
 
 impl Defaults {
-    pub fn port() -> u16 { 3030 }
-    pub fn host() -> String { "0.0.0.0".into() }
-    pub fn log_level() -> String { "info".into() }
-    pub fn log_format() -> String { "pretty".into() }
-    pub fn request_timeout_ms() -> u64 { 60_000 }
-    pub fn total_deadline_ms() -> u64 { 90_000 }
-    pub fn deployment_cache_ttl_ms() -> u64 { 300_000 }
-    pub fn token_safety_buffer_ms() -> u64 { 60_000 }
-    pub fn ai_client_type() -> String { "SAP_AI_Proxy_Rust".into() }
-    pub fn resource_group() -> String { "default".into() }
+    pub fn port() -> u16 {
+        3030
+    }
+    pub fn host() -> String {
+        "0.0.0.0".into()
+    }
+    pub fn log_level() -> String {
+        "info".into()
+    }
+    pub fn log_format() -> String {
+        "pretty".into()
+    }
+    pub fn request_timeout_ms() -> u64 {
+        60_000
+    }
+    pub fn total_deadline_ms() -> u64 {
+        90_000
+    }
+    pub fn deployment_cache_ttl_ms() -> u64 {
+        300_000
+    }
+    pub fn token_safety_buffer_ms() -> u64 {
+        60_000
+    }
+    pub fn ai_client_type() -> String {
+        "SAP_AI_Proxy_Rust".into()
+    }
+    pub fn resource_group() -> String {
+        "default".into()
+    }
 }
 
 impl Config {
@@ -88,19 +111,29 @@ impl Config {
             )
             // Top-level scalars
             .merge(Env::raw().only(&[
-                "PORT", "HOST", "LOG_LEVEL", "LOG_FORMAT", "REQUEST_TIMEOUT_MS",
-                "TOTAL_DEADLINE_MS", "DEPLOYMENT_CACHE_TTL_MS", "TOKEN_SAFETY_BUFFER_MS",
-                "AI_CLIENT_TYPE", "API_KEYS",
+                "PORT",
+                "HOST",
+                "LOG_LEVEL",
+                "LOG_FORMAT",
+                "REQUEST_TIMEOUT_MS",
+                "TOTAL_DEADLINE_MS",
+                "DEPLOYMENT_CACHE_TTL_MS",
+                "TOKEN_SAFETY_BUFFER_MS",
+                "AI_CLIENT_TYPE",
+                "API_KEYS",
             ]));
 
         // Binding secret takes highest precedence (overrides env).
         if let Ok(raw) = std::env::var("AICORE_BINDING_SECRET") {
             let parsed: BindingSecret =
                 serde_json::from_str(&raw).map_err(|e| ConfigError::BadBinding(e.to_string()))?;
-            fig = fig.merge(Json::string(&serde_json::to_string(&parsed.into_overlay()).unwrap()));
+            fig = fig.merge(Json::string(
+                &serde_json::to_string(&parsed.into_overlay()).unwrap(),
+            ));
         }
 
-        fig.extract::<Config>().map_err(|e| ConfigError::Figment(e.to_string()))
+        fig.extract::<Config>()
+            .map_err(|e| ConfigError::Figment(e.to_string()))
     }
 
     pub fn request_timeout(&self) -> Duration {

@@ -35,7 +35,13 @@ impl TokenRefresher {
         client_secret: String,
         safety_buffer: Duration,
     ) -> Self {
-        Self { http, auth_url, client_id, client_secret, safety_buffer }
+        Self {
+            http,
+            auth_url,
+            client_id,
+            client_secret,
+            safety_buffer,
+        }
     }
 
     /// Fetch a token. Used both for initial bootstrap and for periodic refresh.
@@ -54,7 +60,9 @@ impl TokenRefresher {
         let status = resp.status();
         if !status.is_success() {
             let body = resp.text().await.unwrap_or_default();
-            return Err(Error::Internal(format!("token fetch returned {status}: {body}")));
+            return Err(Error::Internal(format!(
+                "token fetch returned {status}: {body}"
+            )));
         }
         let parsed: TokenResponse = resp
             .json()

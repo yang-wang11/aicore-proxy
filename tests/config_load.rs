@@ -1,4 +1,4 @@
-use aicore_proxy::config::{Config, ApiKeyPool};
+use aicore_proxy::config::{ApiKeyPool, Config};
 
 #[test]
 fn loads_from_individual_env_vars() {

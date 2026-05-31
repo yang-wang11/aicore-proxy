@@ -25,7 +25,12 @@ fn make_state() -> AppState {
 async fn health_returns_200_with_version() {
     let app = build_router(make_state());
     let resp = app
-        .oneshot(Request::builder().uri("/health").body(axum::body::Body::empty()).unwrap())
+        .oneshot(
+            Request::builder()
+                .uri("/health")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
@@ -42,7 +47,12 @@ async fn health_does_not_require_auth() {
     // must respond 200. /health is mounted before AuthLayer.
     let app = build_router(make_state());
     let resp = app
-        .oneshot(Request::builder().uri("/health").body(axum::body::Body::empty()).unwrap())
+        .oneshot(
+            Request::builder()
+                .uri("/health")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);

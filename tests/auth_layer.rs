@@ -20,7 +20,12 @@ fn make_pool() -> ApiKeyPool {
 async fn rejects_missing_credentials() {
     let app = build_app(make_pool());
     let resp = app
-        .oneshot(Request::builder().uri("/protected").body(axum::body::Body::empty()).unwrap())
+        .oneshot(
+            Request::builder()
+                .uri("/protected")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);

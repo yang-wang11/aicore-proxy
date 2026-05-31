@@ -1,5 +1,5 @@
-use axum::Json;
 use axum::response::{IntoResponse, Response};
+use axum::Json;
 use http::StatusCode;
 use serde_json::json;
 use std::time::Duration;
@@ -26,7 +26,10 @@ pub enum Error {
     Config(String),
 
     #[error("auth failure: {kind:?}")]
-    Auth { kind: AuthFailure, flavor: ApiFlavor },
+    Auth {
+        kind: AuthFailure,
+        flavor: ApiFlavor,
+    },
 
     #[error("model not found: {0}")]
     ModelNotFound(String),
@@ -54,7 +57,9 @@ pub enum Error {
 impl Error {
     fn flavor(&self) -> ApiFlavor {
         match self {
-            Error::Auth { flavor, .. } | Error::Upstream { flavor, .. } | Error::BadRequest { flavor, .. } => *flavor,
+            Error::Auth { flavor, .. }
+            | Error::Upstream { flavor, .. }
+            | Error::BadRequest { flavor, .. } => *flavor,
             // Errors not associated with a route default to OpenAI flavor.
             _ => ApiFlavor::OpenAI,
         }
@@ -67,7 +72,9 @@ impl Error {
             Error::BadRequest { .. } => StatusCode::BAD_REQUEST,
             Error::Timeout(_) => StatusCode::GATEWAY_TIMEOUT,
             Error::Upstream { status, .. } => *status,
-            Error::Config(_) | Error::Transform(_) | Error::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
+            Error::Config(_) | Error::Transform(_) | Error::Internal(_) => {
+                StatusCode::INTERNAL_SERVER_ERROR
+            }
         }
     }
 
@@ -84,8 +91,14 @@ impl Error {
 
     fn user_message(&self) -> String {
         match self {
-            Error::Auth { kind: AuthFailure::Missing, .. } => "missing API key".into(),
-            Error::Auth { kind: AuthFailure::Invalid, .. } => "invalid API key".into(),
+            Error::Auth {
+                kind: AuthFailure::Missing,
+                ..
+            } => "missing API key".into(),
+            Error::Auth {
+                kind: AuthFailure::Invalid,
+                ..
+            } => "invalid API key".into(),
             Error::ModelNotFound(m) => format!("model not found: {m}"),
             Error::BadRequest { message, .. } => message.clone(),
             Error::Timeout(d) => format!("upstream timeout after {:?}", d),

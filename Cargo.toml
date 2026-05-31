@@ -42,6 +42,9 @@ insta = { version = "1.40", features = ["json"] }
 http-body-util = "0.1"
 tempfile = "3"
 
+[features]
+test-helpers = []
+
 [profile.release]
 lto = "thin"
 codegen-units = 1

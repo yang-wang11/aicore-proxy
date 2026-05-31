@@ -12,13 +12,25 @@ impl Stage for MapAndResolve {
     async fn run(
         &self,
         ctx: &Context,
-        env: &RequestEnvelope,
+        _env: &RequestEnvelope,
         state: &mut PipelineState,
     ) -> Result<(), Error> {
-        // ctx.mapper and ctx.catalog are added to Context in T17 (main.rs wire-up).
-        // Until then, this impl is exercised via run_inner in tests.
-        let _ = (ctx, env, state);
-        unimplemented!("MapAndResolve::run wired in T17")
+        let model = state
+            .model
+            .as_ref()
+            .ok_or_else(|| Error::Internal("MapAndResolve invoked before Validate".to_string()))?;
+        let mapped = ctx.mapper.legacy_upgrade(model);
+        let snap = ctx.catalog.load_full();
+        let candidates = ctx.mapper.resolve(&mapped, &snap);
+        if candidates.is_empty() {
+            return Err(Error::ModelNotFound(format!(
+                "model '{}' not deployed",
+                mapped
+            )));
+        }
+        state.mapped_model = Some(mapped);
+        state.candidates = candidates;
+        Ok(())
     }
 }
 

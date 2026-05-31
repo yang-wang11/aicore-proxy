@@ -12,6 +12,16 @@ path = "src/lib.rs"
 name = "aicore-proxy"
 path = "src/main.rs"
 
+[[test]]
+name = "health"
+path = "tests/health.rs"
+required-features = ["test-helpers"]
+
+[[test]]
+name = "binary_smoke"
+path = "tests/binary_smoke.rs"
+required-features = ["test-helpers"]
+
 [dependencies]
 axum = { version = "0.7", features = ["macros", "tokio", "http2"] }
 tokio = { version = "1.40", features = ["full"] }

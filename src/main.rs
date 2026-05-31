@@ -1,6 +1,10 @@
+use aicore_proxy::catalog::CatalogSnapshot;
 use aicore_proxy::config::Config;
 use aicore_proxy::context::Context;
+use aicore_proxy::health::HealthMap;
+use aicore_proxy::pipeline::Pipelines;
 use aicore_proxy::routing::build_router;
+use aicore_proxy::rr::RoundRobin;
 use aicore_proxy::upstream::{build_http_client, TokenRefresher};
 use arc_swap::ArcSwap;
 use std::net::SocketAddr;
@@ -78,6 +82,15 @@ async fn run(cfg: Config) -> Result<(), ()> {
         api_keys: cfg.api_keys.clone(),
         upstream: http,
         tokens,
+        mapper: Arc::new(
+            aicore_proxy::model_mapper::ModelMapper::from_file(&cfg.model_mapper_rules_path)
+                .map_err(|e| error!(error = %e, "model mapper load failed"))?,
+        ),
+        catalog: Arc::new(ArcSwap::new(CatalogSnapshot::empty())),
+        health: HealthMap::new(),
+        rr: RoundRobin::new(),
+        pipelines: Pipelines::placeholder(),
+        config: Arc::new(cfg.clone()),
     };
 
     let app = build_router(state);

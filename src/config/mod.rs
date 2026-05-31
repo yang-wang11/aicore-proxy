@@ -234,6 +234,44 @@ impl Config {
         Self::load()
     }
 
+    /// Build a minimal Config for tests. All fields are populated with
+    /// sensible stubs; no real network credentials are required.
+    #[cfg(feature = "test-helpers")]
+    pub fn test_default() -> Self {
+        Self {
+            aicore: AicoreConfig {
+                client_id: "test-client-id".into(),
+                client_secret: "test-client-secret".into(),
+                auth_url: url::Url::parse("https://auth.test.invalid/oauth/token").unwrap(),
+                base_url: url::Url::parse("https://api.test.invalid").unwrap(),
+                resource_group: Defaults::resource_group(),
+            },
+            port: Defaults::port(),
+            host: Defaults::host(),
+            log_level: Defaults::log_level(),
+            log_format: Defaults::log_format(),
+            request_timeout_ms: Defaults::request_timeout_ms(),
+            total_deadline_ms: Defaults::total_deadline_ms(),
+            deployment_cache_ttl_ms: Defaults::deployment_cache_ttl_ms(),
+            token_safety_buffer_ms: Defaults::token_safety_buffer_ms(),
+            ai_client_type: Defaults::ai_client_type(),
+            api_keys: ApiKeyPool::empty(),
+            openai_path_template: Defaults::openai_path_template(),
+            anthropic_path_template: Defaults::anthropic_path_template(),
+            ai_resource_group: Defaults::ai_resource_group(),
+            anthropic_version: Defaults::anthropic_version(),
+            catalog_refresh_interval_ms: Defaults::catalog_refresh_interval_ms(),
+            catalog_refresh_jitter_pct: Defaults::catalog_refresh_jitter_pct(),
+            refresh_failure_error_threshold: Defaults::refresh_failure_error_threshold(),
+            health_failure_threshold: Defaults::health_failure_threshold(),
+            health_cooldown_ms: Defaults::health_cooldown_ms(),
+            retry_budget: Defaults::retry_budget(),
+            backoff_base_ms: Defaults::backoff_base_ms(),
+            backoff_max_ms: Defaults::backoff_max_ms(),
+            model_mapper_rules_path: String::new(),
+        }
+    }
+
     pub fn request_timeout(&self) -> Duration {
         Duration::from_millis(self.request_timeout_ms)
     }

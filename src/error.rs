@@ -44,6 +44,9 @@ pub enum Error {
 
     #[error("internal: {0}")]
     Internal(String),
+
+    #[error("service unavailable: {message}")]
+    ServiceUnavailable { message: String, flavor: ApiFlavor },
 }
 
 impl Error {
@@ -51,7 +54,8 @@ impl Error {
         match self {
             Error::Auth { flavor, .. }
             | Error::Upstream { flavor, .. }
-            | Error::BadRequest { flavor, .. } => *flavor,
+            | Error::BadRequest { flavor, .. }
+            | Error::ServiceUnavailable { flavor, .. } => *flavor,
             // Errors not associated with a route default to OpenAI flavor.
             _ => ApiFlavor::OpenAi,
         }
@@ -64,6 +68,7 @@ impl Error {
             Error::BadRequest { .. } => StatusCode::BAD_REQUEST,
             Error::Timeout(_) => StatusCode::GATEWAY_TIMEOUT,
             Error::Upstream { status, .. } => *status,
+            Error::ServiceUnavailable { .. } => StatusCode::SERVICE_UNAVAILABLE,
             Error::Config(_) | Error::Transform(_) | Error::Internal(_) => {
                 StatusCode::INTERNAL_SERVER_ERROR
             }
@@ -76,7 +81,7 @@ impl Error {
             Error::ModelNotFound(_) => "not_found_error",
             Error::BadRequest { .. } => "invalid_request_error",
             Error::Timeout(_) => "timeout_error",
-            Error::Upstream { .. } => "api_error",
+            Error::Upstream { .. } | Error::ServiceUnavailable { .. } => "api_error",
             Error::Config(_) | Error::Transform(_) | Error::Internal(_) => "api_error",
         }
     }
@@ -95,6 +100,7 @@ impl Error {
             Error::BadRequest { message, .. } => message.clone(),
             Error::Timeout(d) => format!("upstream timeout after {:?}", d),
             Error::Upstream { status, .. } => format!("upstream returned {}", status.as_u16()),
+            Error::ServiceUnavailable { message, .. } => message.clone(),
             Error::Config(s) | Error::Transform(s) | Error::Internal(s) => s.clone(),
         }
     }

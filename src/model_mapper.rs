@@ -33,6 +33,14 @@ pub enum MapperError {
 }
 
 impl ModelMapper {
+    /// Returns a mapper with empty rule sets. Useful in tests and stubs.
+    pub fn empty() -> Self {
+        Self {
+            legacy_upgrades: HashMap::new(),
+            fallbacks: HashMap::new(),
+        }
+    }
+
     pub fn from_file(path: impl AsRef<Path>) -> Result<Self, MapperError> {
         let bytes = std::fs::read(path)?;
         let rules: RulesFile = serde_json::from_slice(&bytes)?;

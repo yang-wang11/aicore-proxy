@@ -1,24 +1,11 @@
-use aicore_proxy::config::ApiKeyPool;
 use aicore_proxy::context::Context;
 use aicore_proxy::routing::build_router;
-use aicore_proxy::upstream::{build_http_client, TokenSnapshot};
-use arc_swap::ArcSwap;
 use http::{Request, StatusCode};
 use http_body_util::BodyExt;
-use std::sync::Arc;
-use std::time::{Duration, Instant};
 use tower::ServiceExt;
 
 fn make_state() -> Context {
-    let token = TokenSnapshot {
-        access_token: "tok".into(),
-        expires_at: Instant::now() + Duration::from_secs(3600),
-    };
-    Context {
-        api_keys: ApiKeyPool::empty(),
-        upstream: build_http_client(Duration::from_secs(5), Duration::from_secs(5), 8).unwrap(),
-        tokens: Arc::new(ArcSwap::from_pointee(token)),
-    }
+    Context::test_default()
 }
 
 #[tokio::test]

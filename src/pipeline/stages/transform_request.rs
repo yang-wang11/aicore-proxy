@@ -15,10 +15,17 @@ impl Stage for TransformRequest {
         env: &RequestEnvelope,
         state: &mut PipelineState,
     ) -> Result<(), Error> {
-        // ctx.config is added to Context in T17 (main.rs wire-up).
-        // Until then, this impl is exercised via the transform fn in tests.
-        let _ = (ctx, env, state);
-        unimplemented!("TransformRequest::run wired in T17")
+        let out = crate::transformers::anthropic_request::transform(
+            &env.raw_body,
+            &ctx.config.anthropic_version,
+        )
+        .map_err(|e| Error::BadRequest {
+            message: format!("anthropic body: {e}"),
+            flavor: env.flavor,
+        })?;
+        state.transformed_body = Some(out.body);
+        state.thinking_budget = out.thinking_budget;
+        Ok(())
     }
 }
 

@@ -1,16 +1,9 @@
-use aicore_proxy::catalog::CatalogSnapshot;
 use aicore_proxy::config::Config;
 use aicore_proxy::context::Context;
-use aicore_proxy::health::HealthMap;
-use aicore_proxy::pipeline::Pipelines;
 use aicore_proxy::routing::build_router;
-use aicore_proxy::rr::RoundRobin;
-use aicore_proxy::upstream::{build_http_client, TokenRefresher};
-use arc_swap::ArcSwap;
 use std::net::SocketAddr;
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tracing::{error, info};
@@ -52,50 +45,21 @@ fn main() -> ExitCode {
 }
 
 async fn run(cfg: Config) -> Result<(), ()> {
-    let http = build_http_client(Duration::from_secs(5), cfg.request_timeout(), 64)
-        .map_err(|e| error!(error = %e, "http client build failed"))?;
-
-    let token_refresher = TokenRefresher::new(
-        http.clone(),
-        cfg.aicore.auth_url.clone(),
-        cfg.aicore.client_id.clone(),
-        cfg.aicore.client_secret.clone(),
-        Duration::from_millis(cfg.token_safety_buffer_ms),
-    );
-
-    let initial_token = match token_refresher.bootstrap().await {
-        Ok(t) => t,
-        Err(e) => {
-            error!(error = %e, "OAuth bootstrap failed — refusing to start");
-            return Err(());
-        }
-    };
-    info!("OAuth bootstrap succeeded");
-
-    let tokens = Arc::new(ArcSwap::from_pointee(initial_token));
-
-    // Spawn background refresher.
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    let refresher_handle = tokio::spawn(token_refresher.run(tokens.clone(), shutdown_rx));
+    let config = Arc::new(cfg);
 
-    let state = Context {
-        api_keys: cfg.api_keys.clone(),
-        upstream: http,
-        tokens,
-        mapper: Arc::new(
-            aicore_proxy::model_mapper::ModelMapper::from_file(&cfg.model_mapper_rules_path)
-                .map_err(|e| error!(error = %e, "model mapper load failed"))?,
-        ),
-        catalog: Arc::new(ArcSwap::new(CatalogSnapshot::empty())),
-        health: HealthMap::new(),
-        rr: RoundRobin::new(),
-        pipelines: Pipelines::placeholder(),
-        config: Arc::new(cfg.clone()),
-    };
+    let (state, token_refresher, catalog_refresher) =
+        Context::bootstrap(config.clone(), shutdown_rx.clone())
+            .await
+            .map_err(|e| error!(error = %e, "context bootstrap failed"))?;
+
+    let refresher_handle =
+        tokio::spawn(token_refresher.run(state.tokens.clone(), shutdown_rx.clone()));
+    let catalog_handle = tokio::spawn(catalog_refresher.run());
 
     let app = build_router(state);
 
-    let addr: SocketAddr = format!("{}:{}", cfg.host, cfg.port)
+    let addr: SocketAddr = format!("{}:{}", config.host, config.port)
         .parse()
         .map_err(|e| error!(error = %e, "bad host:port"))?;
     let listener = TcpListener::bind(addr)
@@ -109,11 +73,13 @@ async fn run(cfg: Config) -> Result<(), ()> {
         error!(error = %e, "server error");
         let _ = shutdown_tx.send(true);
         let _ = refresher_handle.await;
+        let _ = catalog_handle.await;
         return Err(());
     }
 
     let _ = shutdown_tx.send(true);
     let _ = refresher_handle.await;
+    let _ = catalog_handle.await;
     info!("shutdown complete");
     Ok(())
 }

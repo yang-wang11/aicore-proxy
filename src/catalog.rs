@@ -1,9 +1,14 @@
 //! Deployment catalog snapshot — immutable, hot-swapped via ArcSwap.
 
 use crate::types::{DeploymentId, ModelName};
+use arc_swap::ArcSwap;
+use rand::Rng;
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::watch;
+use tracing::{error, warn};
 
 #[derive(Debug, Clone)]
 pub struct CatalogEntry {
@@ -192,5 +197,120 @@ mod tests {
     fn empty_envelope_yields_empty_snapshot() {
         let snap = CatalogSnapshot::from_deployments_json(br#"{"resources":[]}"#).unwrap();
         assert!(snap.is_empty());
+    }
+}
+
+// ---------- refresher ----------
+
+pub struct CatalogRefresher {
+    pub http: reqwest::Client,
+    pub deployments_url: String,
+    pub tokens: Arc<ArcSwap<crate::upstream::TokenSnapshot>>,
+    pub catalog: Arc<ArcSwap<CatalogSnapshot>>,
+    pub interval: Duration,
+    pub jitter_pct: u8,
+    pub error_threshold: u32,
+    pub shutdown: watch::Receiver<bool>,
+    pub ai_resource_group: String,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum CatalogFetchError {
+    #[error("http: {0}")]
+    Http(#[from] reqwest::Error),
+    #[error("status {0}")]
+    Status(u16),
+    #[error("parse: {0}")]
+    Parse(#[from] serde_json::Error),
+    #[error("no token available")]
+    NoToken,
+}
+
+impl CatalogRefresher {
+    /// Bootstrap: fetch once, return the snapshot. The caller decides whether
+    /// to exit the process on failure.
+    pub async fn bootstrap(&self) -> Result<CatalogSnapshot, CatalogFetchError> {
+        self.fetch_once().await
+    }
+
+    async fn fetch_once(&self) -> Result<CatalogSnapshot, CatalogFetchError> {
+        let token = self.tokens.load();
+        let token_str = token.as_ref().access_token.as_str();
+        if token_str.is_empty() {
+            return Err(CatalogFetchError::NoToken);
+        }
+        let resp = self
+            .http
+            .get(&self.deployments_url)
+            .bearer_auth(token_str)
+            .header("AI-Resource-Group", &self.ai_resource_group)
+            .send()
+            .await?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(CatalogFetchError::Status(status.as_u16()));
+        }
+        let bytes = resp.bytes().await?;
+        let snap = CatalogSnapshot::from_deployments_json(&bytes)?;
+        Ok(snap)
+    }
+
+    /// Run forever (until shutdown). Logs and keeps stale on failure.
+    pub async fn run(mut self) {
+        let mut consecutive_failures: u32 = 0;
+        loop {
+            let sleep = jittered(self.interval, self.jitter_pct);
+            tokio::select! {
+                _ = tokio::time::sleep(sleep) => {}
+                _ = self.shutdown.changed() => {
+                    if *self.shutdown.borrow() { return; }
+                }
+            }
+
+            match self.fetch_once().await {
+                Ok(snap) => {
+                    self.catalog.store(Arc::new(snap));
+                    consecutive_failures = 0;
+                }
+                Err(e) => {
+                    consecutive_failures += 1;
+                    if consecutive_failures >= self.error_threshold {
+                        error!(error = %e, consecutive_failures, "catalog refresh failing repeatedly");
+                    } else {
+                        warn!(error = %e, consecutive_failures, "catalog refresh failed; serving stale");
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn jittered(base: Duration, pct: u8) -> Duration {
+    if pct == 0 {
+        return base;
+    }
+    let pct = pct.min(100) as f64 / 100.0;
+    let factor: f64 = 1.0 + rand::thread_rng().gen_range(-pct..=pct);
+    let ms = (base.as_millis() as f64 * factor).max(1.0) as u64;
+    Duration::from_millis(ms)
+}
+
+#[cfg(test)]
+mod refresher_tests {
+    use super::*;
+
+    #[test]
+    fn jittered_within_range() {
+        for _ in 0..1000 {
+            let d = jittered(Duration::from_millis(1000), 10);
+            let ms = d.as_millis() as i64;
+            assert!((900..=1100).contains(&ms), "out of range: {}ms", ms);
+        }
+    }
+
+    #[test]
+    fn jittered_zero_pct_is_exact() {
+        let d = jittered(Duration::from_millis(500), 0);
+        assert_eq!(d.as_millis(), 500);
     }
 }

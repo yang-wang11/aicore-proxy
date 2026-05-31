@@ -16,6 +16,7 @@ name = "aicore-proxy"
 version = "0.1.0"
 dependencies = [
  "arc-swap",
+ "async-trait",
  "axum",
  "bytes",
  "dashmap",

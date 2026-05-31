@@ -7,6 +7,7 @@ pub mod context;
 pub mod error;
 pub mod health;
 pub mod model_mapper;
+pub mod pipeline;
 pub mod routing;
 pub mod rr;
 pub mod transformers;

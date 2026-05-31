@@ -243,30 +243,6 @@ impl Config {
     }
 }
 
-#[allow(dead_code)]
-fn parse_u64(key: &str, default: u64) -> Result<u64, ConfigError> {
-    match std::env::var(key) {
-        Ok(s) => s.parse().map_err(|_| ConfigError::Invalid(key.into())),
-        Err(_) => Ok(default),
-    }
-}
-
-#[allow(dead_code)]
-fn parse_u32(key: &str, default: u32) -> Result<u32, ConfigError> {
-    match std::env::var(key) {
-        Ok(s) => s.parse().map_err(|_| ConfigError::Invalid(key.into())),
-        Err(_) => Ok(default),
-    }
-}
-
-#[allow(dead_code)]
-fn parse_u8(key: &str, default: u8) -> Result<u8, ConfigError> {
-    match std::env::var(key) {
-        Ok(s) => s.parse().map_err(|_| ConfigError::Invalid(key.into())),
-        Err(_) => Ok(default),
-    }
-}
-
 /// JSON shape of `AICORE_BINDING_SECRET` — the Cloud Foundry / K8s service
 /// binding format. We translate it to our internal nesting.
 #[derive(Debug, Deserialize)]
@@ -316,8 +292,6 @@ pub enum ConfigError {
     BadBinding(String),
     #[error("config load failed: {0}")]
     Figment(String),
-    #[error("invalid value for {0}")]
-    Invalid(String),
     #[error("required environment variable {0} is not set")]
     Missing(String),
 }
@@ -381,5 +355,33 @@ mod tests {
         assert_eq!(cfg.backoff_base_ms, 100);
         assert_eq!(cfg.backoff_max_ms, 5_000);
         assert_eq!(cfg.model_mapper_rules_path, "/tmp/rules.json");
+    }
+
+    #[test]
+    fn missing_model_mapper_rules_path_returns_missing_error() {
+        let _guard = lock_env();
+        // Set all required vars.
+        std::env::set_var("AICORE_AUTH_URL", "https://auth.example/oauth/token");
+        std::env::set_var("AICORE_BASE_URL", "https://api.example");
+        std::env::set_var("AICORE_CLIENT_ID", "id");
+        std::env::set_var("AICORE_CLIENT_SECRET", "secret");
+        std::env::set_var(
+            "AICORE_OPENAI_PATH_TEMPLATE",
+            "/v2/inference/deployments/{deployment_id}/chat/completions",
+        );
+        std::env::set_var(
+            "AICORE_ANTHROPIC_PATH_TEMPLATE",
+            "/v2/inference/deployments/{deployment_id}/invoke",
+        );
+        std::env::set_var("AICORE_AI_RESOURCE_GROUP", "default");
+        std::env::remove_var("API_KEYS");
+        std::env::remove_var("AICORE_BINDING_SECRET");
+        // Explicitly absent — this is the var under test.
+        std::env::remove_var("MODEL_MAPPER_RULES_PATH");
+
+        match Config::load() {
+            Err(ConfigError::Missing(s)) => assert_eq!(s, "MODEL_MAPPER_RULES_PATH"),
+            other => panic!("expected Missing(MODEL_MAPPER_RULES_PATH), got {:?}", other),
+        }
     }
 }

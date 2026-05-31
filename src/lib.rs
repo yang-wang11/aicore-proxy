@@ -9,5 +9,6 @@ pub mod health;
 pub mod model_mapper;
 pub mod routing;
 pub mod rr;
+pub mod transformers;
 pub mod types;
 pub mod upstream;

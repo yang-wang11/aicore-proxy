@@ -1,18 +1,10 @@
+use crate::types::ApiFlavor;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use http::StatusCode;
 use serde_json::json;
 use std::time::Duration;
 use thiserror::Error;
-
-/// Selects which error envelope shape to render in the HTTP response.
-/// OpenAI: `{"error": {"type": "...", "message": "..."}}`
-/// Anthropic: `{"type": "error", "error": {"type": "...", "message": "..."}}`
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ApiFlavor {
-    OpenAI,
-    Anthropic,
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AuthFailure {
@@ -61,7 +53,7 @@ impl Error {
             | Error::Upstream { flavor, .. }
             | Error::BadRequest { flavor, .. } => *flavor,
             // Errors not associated with a route default to OpenAI flavor.
-            _ => ApiFlavor::OpenAI,
+            _ => ApiFlavor::OpenAi,
         }
     }
 
@@ -114,7 +106,7 @@ impl IntoResponse for Error {
         let err_type = self.error_type_str();
         let message = self.user_message();
         let body = match self.flavor() {
-            ApiFlavor::OpenAI => json!({
+            ApiFlavor::OpenAi => json!({
                 "error": { "type": err_type, "message": message }
             }),
             ApiFlavor::Anthropic => json!({

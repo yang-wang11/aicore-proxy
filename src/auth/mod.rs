@@ -1,7 +1,8 @@
 pub mod timing_safe;
 
 use crate::config::ApiKeyPool;
-use crate::error::{ApiFlavor, AuthFailure, Error};
+use crate::error::{AuthFailure, Error};
+use crate::types::ApiFlavor;
 use axum::extract::Request;
 use axum::response::{IntoResponse, Response};
 use std::task::{Context, Poll};
@@ -57,7 +58,7 @@ where
             .extensions()
             .get::<ApiFlavor>()
             .copied()
-            .unwrap_or(ApiFlavor::OpenAI);
+            .unwrap_or(ApiFlavor::OpenAi);
 
         let candidate = pick_candidate(&req);
         let mut inner = self.inner.clone();

@@ -1,4 +1,5 @@
-use aicore_proxy::error::{ApiFlavor, Error};
+use aicore_proxy::error::{AuthFailure, Error};
+use aicore_proxy::types::ApiFlavor;
 use axum::response::IntoResponse;
 use http::StatusCode;
 
@@ -6,7 +7,7 @@ use http::StatusCode;
 async fn openai_flavor_renders_openai_envelope() {
     let err = Error::BadRequest {
         message: "missing field 'model'".into(),
-        flavor: ApiFlavor::OpenAI,
+        flavor: ApiFlavor::OpenAi,
     };
     let resp = err.into_response();
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
@@ -34,8 +35,8 @@ async fn anthropic_flavor_renders_anthropic_envelope() {
 #[tokio::test]
 async fn auth_failure_renders_401_with_correct_envelope() {
     let err = Error::Auth {
-        kind: aicore_proxy::error::AuthFailure::Missing,
-        flavor: ApiFlavor::OpenAI,
+        kind: AuthFailure::Missing,
+        flavor: ApiFlavor::OpenAi,
     };
     let resp = err.into_response();
     assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);

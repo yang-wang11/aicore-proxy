@@ -39,7 +39,9 @@ impl HealthState {
         self.cooldown_until_ms.store(0, Ordering::Relaxed);
     }
 
-    /// Returns true if the cooldown was newly engaged.
+    /// Records a failure. Returns `true` if the failure count is at or above
+    /// `threshold`, meaning the cooldown is engaged or has been re-extended
+    /// to `now_ms + cooldown_ms`. Returns `false` while still below threshold.
     pub fn record_failure(&self, threshold: u32, cooldown_ms: u64, now_ms: u64) -> bool {
         let n = self.failure_count.fetch_add(1, Ordering::Relaxed) + 1;
         if n >= threshold {

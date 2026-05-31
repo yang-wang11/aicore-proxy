@@ -428,12 +428,12 @@ mod tests {
         for _ in 0..200 {
             let d = backoff(0, 100, 5_000);
             let ms = d.as_millis() as u64;
-            assert!(ms >= 50 && ms <= 100, "attempt 0 base 100: got {ms}");
+            assert!((50..=100).contains(&ms), "attempt 0 base 100: got {ms}");
         }
         for _ in 0..200 {
             let d = backoff(20, 100, 5_000);
             let ms = d.as_millis() as u64;
-            assert!(ms >= 2_500 && ms <= 5_000, "saturated cap: got {ms}");
+            assert!((2_500..=5_000).contains(&ms), "saturated cap: got {ms}");
         }
     }
 }

@@ -29,14 +29,13 @@ impl AnthropicReframer {
         self.pending.extend_from_slice(chunk);
         let mut out = BytesMut::new();
         loop {
-            // Find frame boundary `\n\n`.
-            let Some(end) = find_double_newline(&self.pending) else {
+            // Find frame boundary `\n\n` or `\r\n\r\n`.
+            let Some((end, boundary_len)) = find_double_newline(&self.pending) else {
                 break;
             };
-            // Drain `frame` (without the `\n\n`) and the boundary.
+            // Drain `frame` (without the boundary) and then skip the boundary itself.
             let frame = self.pending.split_to(end);
-            // Skip the `\n\n` (2 bytes).
-            let _ = self.pending.split_to(2);
+            let _ = self.pending.split_to(boundary_len);
             if let Some(reframed) = reframe_one(&frame) {
                 out.extend_from_slice(&reframed);
             }
@@ -59,12 +58,13 @@ impl AnthropicReframer {
     }
 }
 
-fn find_double_newline(buf: &[u8]) -> Option<usize> {
-    // Returns index where `\n\n` starts. Tolerates `\r\n\r\n` by also checking that.
+fn find_double_newline(buf: &[u8]) -> Option<(usize, usize)> {
+    // Returns (frame_end, boundary_len): index before the boundary and the
+    // boundary's byte length (2 for `\n\n`, 4 for `\r\n\r\n`).
     let mut i = 0;
     while i + 1 < buf.len() {
         if buf[i] == b'\n' && buf[i + 1] == b'\n' {
-            return Some(i);
+            return Some((i, 2));
         }
         if i + 3 < buf.len()
             && buf[i] == b'\r'
@@ -72,7 +72,7 @@ fn find_double_newline(buf: &[u8]) -> Option<usize> {
             && buf[i + 2] == b'\r'
             && buf[i + 3] == b'\n'
         {
-            return Some(i);
+            return Some((i, 4));
         }
         i += 1;
     }
@@ -284,6 +284,23 @@ mod tests {
         let mut r = AnthropicReframer::new();
         let out = r.push(b"data: {\"type\":\"x\"}\r\n\r\n");
         assert_eq!(s(&out), "event: x\ndata: {\"type\":\"x\"}\n\n");
+    }
+
+    #[test]
+    fn two_crlf_frames_back_to_back() {
+        let mut r = AnthropicReframer::new();
+        let out = r.push(b"data: {\"type\":\"a\"}\r\n\r\ndata: {\"type\":\"b\"}\r\n\r\n");
+        let s = String::from_utf8(out.to_vec()).unwrap();
+        // Both frames must be present and well-formed; no stray \r should leak.
+        assert!(
+            s.contains("event: a\ndata: {\"type\":\"a\"}\n\n"),
+            "got: {s:?}"
+        );
+        assert!(
+            s.contains("event: b\ndata: {\"type\":\"b\"}\n\n"),
+            "got: {s:?}"
+        );
+        assert!(!s.contains('\r'), "stray CR leaked into output: {s:?}");
     }
 
     /// Property-style: feed the same payload one byte at a time and expect

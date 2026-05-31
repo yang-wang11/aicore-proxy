@@ -34,6 +34,32 @@ pub struct Config {
         default = "ApiKeyPool::empty"
     )]
     pub api_keys: ApiKeyPool,
+    #[serde(default = "Defaults::openai_path_template")]
+    pub openai_path_template: String,
+    #[serde(default = "Defaults::anthropic_path_template")]
+    pub anthropic_path_template: String,
+    #[serde(default = "Defaults::ai_resource_group")]
+    pub ai_resource_group: String,
+    #[serde(default = "Defaults::anthropic_version")]
+    pub anthropic_version: String,
+    #[serde(default = "Defaults::catalog_refresh_interval_ms")]
+    pub catalog_refresh_interval_ms: u64,
+    #[serde(default = "Defaults::catalog_refresh_jitter_pct")]
+    pub catalog_refresh_jitter_pct: u8,
+    #[serde(default = "Defaults::refresh_failure_error_threshold")]
+    pub refresh_failure_error_threshold: u32,
+    #[serde(default = "Defaults::health_failure_threshold")]
+    pub health_failure_threshold: u32,
+    #[serde(default = "Defaults::health_cooldown_ms")]
+    pub health_cooldown_ms: u64,
+    #[serde(default = "Defaults::retry_budget")]
+    pub retry_budget: u32,
+    #[serde(default = "Defaults::backoff_base_ms")]
+    pub backoff_base_ms: u64,
+    #[serde(default = "Defaults::backoff_max_ms")]
+    pub backoff_max_ms: u64,
+    #[serde(default)]
+    pub model_mapper_rules_path: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -83,6 +109,42 @@ impl Defaults {
     pub fn resource_group() -> String {
         "default".into()
     }
+    pub fn openai_path_template() -> String {
+        "/v2/inference/deployments/{deployment_id}/chat/completions".into()
+    }
+    pub fn anthropic_path_template() -> String {
+        "/v2/inference/deployments/{deployment_id}/invoke".into()
+    }
+    pub fn ai_resource_group() -> String {
+        "default".into()
+    }
+    pub fn anthropic_version() -> String {
+        "bedrock-2023-05-31".into()
+    }
+    pub fn catalog_refresh_interval_ms() -> u64 {
+        300_000
+    }
+    pub fn catalog_refresh_jitter_pct() -> u8 {
+        10
+    }
+    pub fn refresh_failure_error_threshold() -> u32 {
+        3
+    }
+    pub fn health_failure_threshold() -> u32 {
+        3
+    }
+    pub fn health_cooldown_ms() -> u64 {
+        30_000
+    }
+    pub fn retry_budget() -> u32 {
+        3
+    }
+    pub fn backoff_base_ms() -> u64 {
+        100
+    }
+    pub fn backoff_max_ms() -> u64 {
+        5_000
+    }
 }
 
 impl Config {
@@ -110,18 +172,41 @@ impl Config {
                     }),
             )
             // Top-level scalars
-            .merge(Env::raw().only(&[
-                "PORT",
-                "HOST",
-                "LOG_LEVEL",
-                "LOG_FORMAT",
-                "REQUEST_TIMEOUT_MS",
-                "TOTAL_DEADLINE_MS",
-                "DEPLOYMENT_CACHE_TTL_MS",
-                "TOKEN_SAFETY_BUFFER_MS",
-                "AI_CLIENT_TYPE",
-                "API_KEYS",
-            ]));
+            .merge(
+                Env::raw()
+                    .only(&[
+                        "PORT",
+                        "HOST",
+                        "LOG_LEVEL",
+                        "LOG_FORMAT",
+                        "REQUEST_TIMEOUT_MS",
+                        "TOTAL_DEADLINE_MS",
+                        "DEPLOYMENT_CACHE_TTL_MS",
+                        "TOKEN_SAFETY_BUFFER_MS",
+                        "AI_CLIENT_TYPE",
+                        "API_KEYS",
+                        "AICORE_OPENAI_PATH_TEMPLATE",
+                        "AICORE_ANTHROPIC_PATH_TEMPLATE",
+                        "AICORE_AI_RESOURCE_GROUP",
+                        "AICORE_ANTHROPIC_VERSION",
+                        "CATALOG_REFRESH_INTERVAL_MS",
+                        "CATALOG_REFRESH_JITTER_PCT",
+                        "REFRESH_FAILURE_ERROR_THRESHOLD",
+                        "HEALTH_FAILURE_THRESHOLD",
+                        "HEALTH_COOLDOWN_MS",
+                        "RETRY_BUDGET",
+                        "BACKOFF_BASE_MS",
+                        "BACKOFF_MAX_MS",
+                        "MODEL_MAPPER_RULES_PATH",
+                    ])
+                    .map(|key| match key.as_str() {
+                        "AICORE_OPENAI_PATH_TEMPLATE" => "openai_path_template".into(),
+                        "AICORE_ANTHROPIC_PATH_TEMPLATE" => "anthropic_path_template".into(),
+                        "AICORE_AI_RESOURCE_GROUP" => "ai_resource_group".into(),
+                        "AICORE_ANTHROPIC_VERSION" => "anthropic_version".into(),
+                        other => other.to_lowercase().into(),
+                    }),
+            );
 
         // Binding secret takes highest precedence (overrides env).
         if let Ok(raw) = std::env::var("AICORE_BINDING_SECRET") {
@@ -136,12 +221,42 @@ impl Config {
             .map_err(|e| ConfigError::Figment(e.to_string()))
     }
 
+    /// Alias for [`Config::load`] — used by tests and callers that prefer the
+    /// `from_env` naming convention.
+    pub fn from_env() -> Result<Self, ConfigError> {
+        Self::load()
+    }
+
     pub fn request_timeout(&self) -> Duration {
         Duration::from_millis(self.request_timeout_ms)
     }
 
     pub fn total_deadline(&self) -> Duration {
         Duration::from_millis(self.total_deadline_ms)
+    }
+}
+
+#[allow(dead_code)]
+fn parse_u64(key: &str, default: u64) -> Result<u64, ConfigError> {
+    match std::env::var(key) {
+        Ok(s) => s.parse().map_err(|_| ConfigError::Invalid(key.into())),
+        Err(_) => Ok(default),
+    }
+}
+
+#[allow(dead_code)]
+fn parse_u32(key: &str, default: u32) -> Result<u32, ConfigError> {
+    match std::env::var(key) {
+        Ok(s) => s.parse().map_err(|_| ConfigError::Invalid(key.into())),
+        Err(_) => Ok(default),
+    }
+}
+
+#[allow(dead_code)]
+fn parse_u8(key: &str, default: u8) -> Result<u8, ConfigError> {
+    match std::env::var(key) {
+        Ok(s) => s.parse().map_err(|_| ConfigError::Invalid(key.into())),
+        Err(_) => Ok(default),
     }
 }
 
@@ -194,4 +309,68 @@ pub enum ConfigError {
     BadBinding(String),
     #[error("config load failed: {0}")]
     Figment(String),
+    #[error("invalid value for {0}")]
+    Invalid(String),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Serialize access to process-wide env vars so parallel test threads
+    /// don't interfere with each other.
+    fn lock_env() -> std::sync::MutexGuard<'static, ()> {
+        use std::sync::{Mutex, OnceLock};
+        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+        let lock = LOCK.get_or_init(|| Mutex::new(()));
+        lock.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    #[test]
+    fn config_loads_tranche_b_env_vars() {
+        let _guard = lock_env();
+        std::env::set_var(
+            "AICORE_OPENAI_PATH_TEMPLATE",
+            "/v2/inference/deployments/{deployment_id}/chat/completions",
+        );
+        std::env::set_var(
+            "AICORE_ANTHROPIC_PATH_TEMPLATE",
+            "/v2/inference/deployments/{deployment_id}/invoke",
+        );
+        std::env::set_var("AICORE_AI_RESOURCE_GROUP", "default");
+        std::env::set_var("MODEL_MAPPER_RULES_PATH", "/tmp/rules.json");
+        // Re-load all required vars from Tranche A as well
+        std::env::set_var("AICORE_AUTH_URL", "https://auth.example/oauth/token");
+        std::env::set_var("AICORE_BASE_URL", "https://api.example");
+        std::env::set_var("AICORE_CLIENT_ID", "id");
+        std::env::set_var("AICORE_CLIENT_SECRET", "secret");
+        // Set total_deadline_ms explicitly — plan asserts 120_000 for this field
+        std::env::set_var("TOTAL_DEADLINE_MS", "120000");
+        // API_KEYS is optional (defaults to empty pool) — omit to test that path
+        std::env::remove_var("API_KEYS");
+        std::env::remove_var("AICORE_BINDING_SECRET");
+
+        let cfg = Config::from_env().expect("load");
+        assert_eq!(
+            cfg.openai_path_template,
+            "/v2/inference/deployments/{deployment_id}/chat/completions"
+        );
+        assert_eq!(
+            cfg.anthropic_path_template,
+            "/v2/inference/deployments/{deployment_id}/invoke"
+        );
+        assert_eq!(cfg.ai_resource_group, "default");
+        assert_eq!(cfg.anthropic_version, "bedrock-2023-05-31"); // default
+        assert_eq!(cfg.catalog_refresh_interval_ms, 300_000); // default
+        assert_eq!(cfg.catalog_refresh_jitter_pct, 10); // default
+        assert_eq!(cfg.refresh_failure_error_threshold, 3);
+        assert_eq!(cfg.health_failure_threshold, 3);
+        assert_eq!(cfg.health_cooldown_ms, 30_000);
+        assert_eq!(cfg.retry_budget, 3);
+        assert_eq!(cfg.request_timeout_ms, 60_000);
+        assert_eq!(cfg.total_deadline_ms, 120_000);
+        assert_eq!(cfg.backoff_base_ms, 100);
+        assert_eq!(cfg.backoff_max_ms, 5_000);
+        assert_eq!(cfg.model_mapper_rules_path, "/tmp/rules.json");
+    }
 }

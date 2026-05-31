@@ -8,6 +8,7 @@ fn loads_from_individual_env_vars() {
     std::env::set_var("AICORE_AUTH_URL", "https://auth.example.com/oauth/token");
     std::env::set_var("AICORE_BASE_URL", "https://api.example.com");
     std::env::set_var("API_KEYS", r#"[{"key":"sk-test","label":"test"}]"#);
+    std::env::set_var("MODEL_MAPPER_RULES_PATH", "/tmp/test-rules.json");
     std::env::remove_var("AICORE_BINDING_SECRET");
 
     let cfg = Config::load().expect("config load");
@@ -29,6 +30,7 @@ fn binding_secret_overrides_individual_env_vars() {
         r#"{"clientid":"from-binding","clientsecret":"binding-secret","url":"https://b-auth.example.com","serviceurls":{"AI_API_URL":"https://b-api.example.com"}}"#,
     );
     std::env::set_var("API_KEYS", r#"[{"key":"sk-test"}]"#);
+    std::env::set_var("MODEL_MAPPER_RULES_PATH", "/tmp/test-rules.json");
 
     let cfg = Config::load().expect("config load");
 
@@ -62,6 +64,7 @@ fn lock_env() -> std::sync::MutexGuard<'static, ()> {
         "AICORE_BASE_URL",
         "AICORE_BINDING_SECRET",
         "API_KEYS",
+        "MODEL_MAPPER_RULES_PATH",
     ] {
         std::env::remove_var(k);
     }

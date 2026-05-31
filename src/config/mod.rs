@@ -217,8 +217,15 @@ impl Config {
             ));
         }
 
-        fig.extract::<Config>()
-            .map_err(|e| ConfigError::Figment(e.to_string()))
+        let cfg = fig
+            .extract::<Config>()
+            .map_err(|e| ConfigError::Figment(e.to_string()))?;
+
+        if cfg.model_mapper_rules_path.is_empty() {
+            return Err(ConfigError::Missing("MODEL_MAPPER_RULES_PATH".into()));
+        }
+
+        Ok(cfg)
     }
 
     /// Alias for [`Config::load`] — used by tests and callers that prefer the
@@ -311,6 +318,8 @@ pub enum ConfigError {
     Figment(String),
     #[error("invalid value for {0}")]
     Invalid(String),
+    #[error("required environment variable {0} is not set")]
+    Missing(String),
 }
 
 #[cfg(test)]

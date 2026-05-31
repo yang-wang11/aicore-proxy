@@ -4,6 +4,7 @@ pub mod auth;
 pub mod config;
 pub mod context;
 pub mod error;
+pub mod health;
 pub mod routing;
 pub mod rr;
 pub mod types;

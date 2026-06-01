@@ -42,6 +42,10 @@ path = "tests/pipeline_errors.rs"
 name = "e2e_smoke"
 path = "tests/e2e_smoke.rs"
 
+[[test]]
+name = "access_log"
+path = "tests/access_log.rs"
+
 [dependencies]
 axum = { version = "0.7", features = ["macros", "tokio", "http2"] }
 tokio = { version = "1.40", features = ["full"] }

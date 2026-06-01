@@ -19,6 +19,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub fn router(ctx: Context) -> Router {
+    use crate::observability::AccessLogLayer;
     Router::new()
         .route(
             "/v1/chat/completions",
@@ -32,6 +33,7 @@ pub fn router(ctx: Context) -> Router {
             "/v1/models",
             get(models).route_layer(middleware::from_fn(stamp_openai)),
         )
+        .layer(AccessLogLayer::new())
         .with_state(ctx)
 }
 

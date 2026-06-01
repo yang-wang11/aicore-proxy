@@ -2,6 +2,8 @@
 
 pub mod stage;
 pub mod stages;
+pub mod state_meta;
+pub use state_meta::RequestMeta;
 
 use crate::context::Context;
 use crate::error::Error;
@@ -74,11 +76,14 @@ impl Pipeline for OpenAiChatPipeline {
         let mut state = PS::default();
         Validate.run(ctx, &env, &mut state).await?;
         MapAndResolve.run(ctx, &env, &mut state).await?;
-        if state.stream {
-            forward_streaming(ctx, &env, &mut state).await
+        let mut resp = if state.stream {
+            forward_streaming(ctx, &env, &mut state).await?
         } else {
-            forward_non_streaming(ctx, &env, &mut state).await
-        }
+            forward_non_streaming(ctx, &env, &mut state).await?
+        };
+        resp.extensions_mut()
+            .insert(RequestMeta::from_state(env.flavor, &state));
+        Ok(resp)
     }
 }
 
@@ -91,11 +96,14 @@ impl Pipeline for AnthropicMessagesPipeline {
         Validate.run(ctx, &env, &mut state).await?;
         MapAndResolve.run(ctx, &env, &mut state).await?;
         TransformRequest.run(ctx, &env, &mut state).await?;
-        if state.stream {
-            forward_streaming(ctx, &env, &mut state).await
+        let mut resp = if state.stream {
+            forward_streaming(ctx, &env, &mut state).await?
         } else {
-            forward_non_streaming(ctx, &env, &mut state).await
-        }
+            forward_non_streaming(ctx, &env, &mut state).await?
+        };
+        resp.extensions_mut()
+            .insert(RequestMeta::from_state(env.flavor, &state));
+        Ok(resp)
     }
 }
 
@@ -103,7 +111,7 @@ pub struct ModelsPipeline;
 
 #[async_trait]
 impl Pipeline for ModelsPipeline {
-    async fn handle(&self, ctx: &Context, _env: RequestEnvelope) -> Result<Response, Error> {
+    async fn handle(&self, ctx: &Context, env: RequestEnvelope) -> Result<Response, Error> {
         // Reads the live catalog snapshot, returns a flat list.
         let snap = ctx.catalog.load_full();
         let entries = snap.entries();
@@ -117,10 +125,14 @@ impl Pipeline for ModelsPipeline {
             })).collect::<Vec<_>>(),
         });
         let bytes = serde_json::to_vec(&body).map_err(|e| Error::Internal(e.to_string()))?;
-        Response::builder()
+        let state = PS::default();
+        let mut resp = Response::builder()
             .status(200)
             .header("Content-Type", "application/json")
             .body(Body::from(bytes))
-            .map_err(|e| Error::Internal(e.to_string()))
+            .map_err(|e| Error::Internal(e.to_string()))?;
+        resp.extensions_mut()
+            .insert(RequestMeta::from_state(env.flavor, &state));
+        Ok(resp)
     }
 }

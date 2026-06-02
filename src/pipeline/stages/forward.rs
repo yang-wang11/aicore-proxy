@@ -93,6 +93,9 @@ async fn send_one_attempt(
         (ApiFlavor::OpenAi, _) => &ctx.config.openai_path_template,
         (ApiFlavor::Anthropic, false) => &ctx.config.anthropic_path_template,
         (ApiFlavor::Anthropic, true) => &ctx.config.anthropic_streaming_path_template,
+        // Responses translates to Chat Completions before forward, so the deployment
+        // path template is shared with OpenAi. Task 5 may revisit if SAP exposes a
+        // dedicated upstream route.
         (ApiFlavor::OpenAiResponses, _) => &ctx.config.openai_path_template,
     };
     let url = build_url(template, deployment, ctx.config.aicore.base_url.as_str());
@@ -333,18 +336,8 @@ fn build_streaming_response(
     let upstream = resp.bytes_stream();
     let body_stream: futures::stream::BoxStream<'static, Result<Bytes, std::io::Error>> =
         match flavor {
-            ApiFlavor::OpenAi => upstream
-                .map(|r| r.map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e)))
-                .filter(|item| {
-                    futures::future::ready(match item {
-                        Ok(b) => !b.is_empty(),
-                        Err(_) => true,
-                    })
-                })
-                .boxed(),
-            // TODO(tranche-d-task-6): replace this temporary pass-through with the
-            // real Responses-API reframer once Task 6 lands.
-            ApiFlavor::OpenAiResponses => upstream
+            // TODO(tranche-d-task-6): split this arm and add the real Responses reframer.
+            ApiFlavor::OpenAi | ApiFlavor::OpenAiResponses => upstream
                 .map(|r| r.map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e)))
                 .filter(|item| {
                     futures::future::ready(match item {

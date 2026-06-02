@@ -98,4 +98,11 @@ mod tests {
     fn openai_responses_route_kind_is_distinct() {
         assert_ne!(RouteKind::OpenAiChat, RouteKind::OpenAiResponses);
     }
+
+    #[test]
+    fn api_flavor_displays_snake_case() {
+        assert_eq!(ApiFlavor::OpenAi.to_string(), "openai");
+        assert_eq!(ApiFlavor::Anthropic.to_string(), "anthropic");
+        assert_eq!(ApiFlavor::OpenAiResponses.to_string(), "openai_responses");
+    }
 }

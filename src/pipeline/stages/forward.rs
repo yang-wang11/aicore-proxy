@@ -354,8 +354,7 @@ fn build_streaming_response(
     let upstream = resp.bytes_stream();
     let body_stream: futures::stream::BoxStream<'static, Result<Bytes, std::io::Error>> =
         match flavor {
-            // TODO(tranche-d-task-6): split this arm and add the real Responses reframer.
-            ApiFlavor::OpenAi | ApiFlavor::OpenAiResponses => upstream
+            ApiFlavor::OpenAi => upstream
                 .map(|r| r.map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e)))
                 .filter(|item| {
                     futures::future::ready(match item {
@@ -364,6 +363,52 @@ fn build_streaming_response(
                     })
                 })
                 .boxed(),
+            ApiFlavor::OpenAiResponses => {
+                let reframer = std::sync::Arc::new(tokio::sync::Mutex::new(
+                    crate::transformers::openai_responses_stream::ResponsesReframer::new(),
+                ));
+                let reframer_for_flush = reframer.clone();
+                let mapped = upstream.then(move |chunk_res| {
+                    let reframer = reframer.clone();
+                    async move {
+                        match chunk_res {
+                            Ok(chunk) => {
+                                let mut g = reframer.lock().await;
+                                Ok(g.push(&chunk))
+                            }
+                            Err(e) => {
+                                // Per design doc: response.completed is the hard
+                                // terminator — Codex's SSE loop hangs without it.
+                                // Flush terminal events before surfacing the error.
+                                let mut g = reframer.lock().await;
+                                let final_bytes = g.flush();
+                                tracing::warn!(
+                                    error = %e,
+                                    "upstream stream error — flushing reframer terminal events"
+                                );
+                                if final_bytes.is_empty() {
+                                    Err(std::io::Error::new(std::io::ErrorKind::Other, e))
+                                } else {
+                                    Ok(final_bytes)
+                                }
+                            }
+                        }
+                    }
+                });
+                let tail = stream::once(async move {
+                    let mut g = reframer_for_flush.lock().await;
+                    Ok(g.flush())
+                });
+                mapped
+                    .chain(tail)
+                    .filter(|item| {
+                        futures::future::ready(match item {
+                            Ok(b) => !b.is_empty(),
+                            Err(_) => true,
+                        })
+                    })
+                    .boxed()
+            }
             ApiFlavor::Anthropic => {
                 let reframer =
                     std::sync::Arc::new(tokio::sync::Mutex::new(AnthropicReframer::new()));

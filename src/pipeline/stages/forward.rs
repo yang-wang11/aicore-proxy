@@ -169,14 +169,24 @@ pub(crate) async fn forward_non_streaming(
                 let status = resp.status();
                 let headers = resp.headers().clone();
                 let bytes = resp.bytes().await.unwrap_or_default();
+                let final_bytes = if env.flavor == ApiFlavor::OpenAiResponses {
+                    crate::transformers::openai_responses_response::synthesize(&bytes)
+                        .map_err(|e| Error::Internal(format!("responses synth: {e}")))?
+                } else {
+                    bytes
+                };
                 let mut builder = Response::builder().status(status);
                 for (k, v) in headers.iter() {
-                    if !is_hop_by_hop(k.as_str()) {
-                        builder = builder.header(k, v);
+                    if is_hop_by_hop(k.as_str())
+                        || (env.flavor == ApiFlavor::OpenAiResponses
+                            && k.as_str().eq_ignore_ascii_case("content-length"))
+                    {
+                        continue;
                     }
+                    builder = builder.header(k, v);
                 }
                 return builder
-                    .body(Body::from(bytes))
+                    .body(Body::from(final_bytes))
                     .map_err(|e| Error::Internal(e.to_string()));
             }
             Ok(resp) if is_retryable(resp.status()) => {

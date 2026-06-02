@@ -188,10 +188,16 @@ pub(crate) async fn forward_non_streaming(
                 for (k, v) in headers.iter() {
                     if is_hop_by_hop(k.as_str())
                         || (body_rewritten && k.as_str().eq_ignore_ascii_case("content-length"))
+                        || (body_rewritten && k.as_str().eq_ignore_ascii_case("content-type"))
                     {
                         continue;
                     }
                     builder = builder.header(k, v);
+                }
+                if body_rewritten {
+                    // Synthesized JSON body — assert content-type explicitly so
+                    // upstream variations (charset suffixes, etc.) don't leak.
+                    builder = builder.header("content-type", "application/json");
                 }
                 return builder
                     .body(Body::from(final_bytes))
@@ -380,6 +386,13 @@ fn build_streaming_response(
                                 // Per design doc: response.completed is the hard
                                 // terminator — Codex's SSE loop hangs without it.
                                 // Flush terminal events before surfacing the error.
+                                // Reframer.flush() now synthesizes a minimal
+                                // response.created → response.completed sequence
+                                // even when no upstream chunks were processed,
+                                // so final_bytes is always non-empty here on the
+                                // first error; on subsequent errors completed
+                                // short-circuits flush() to empty and we surface
+                                // the error.
                                 let mut g = reframer.lock().await;
                                 let final_bytes = g.flush();
                                 tracing::warn!(

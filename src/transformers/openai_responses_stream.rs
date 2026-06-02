@@ -68,6 +68,9 @@ impl ResponsesReframer {
     }
 
     /// Called at end-of-stream; emits any final events (response.completed if not yet).
+    /// If no upstream chunks were ever processed, synthesizes a minimal
+    /// response.created → response.completed sequence so clients (e.g. Codex's
+    /// SSE loop) always see a terminator and never hang waiting for one.
     pub fn flush(&mut self) -> Bytes {
         if self.completed {
             return Bytes::new();
@@ -79,6 +82,13 @@ impl ResponsesReframer {
             self.process_sse_line(&pending, &mut out);
         }
         if !self.completed {
+            // If nothing has been emitted yet, the client is still waiting for
+            // response.created. Synthesize it from a minimal stub so the
+            // terminal sequence (response.created → response.completed) is
+            // well-formed even on a header-then-error upstream failure.
+            if !self.sent_created {
+                self.ensure_created(&mut out, &Value::Null);
+            }
             self.emit_terminal(&mut out, None);
         }
         Bytes::from(out)
@@ -478,5 +488,27 @@ mod tests {
             s.contains("\"arguments\":\"{\\\"a\\\":1}\""),
             "accumulated args wrong:\n{s}"
         );
+    }
+
+    #[test]
+    fn flush_without_any_chunks_synthesizes_terminal_sequence() {
+        // Simulates upstream errored after headers but before any SSE chunk
+        // arrived. The forward stage's error branch will call flush() on a
+        // reframer that has seen nothing — Codex still expects
+        // response.created → response.completed or it hangs.
+        let mut r = ResponsesReframer::new();
+        let bytes = r.flush();
+        let s = std::str::from_utf8(&bytes).unwrap();
+        assert!(
+            s.contains("\"type\":\"response.created\""),
+            "missing synthesized response.created:\n{s}"
+        );
+        assert!(
+            s.contains("\"type\":\"response.completed\""),
+            "missing synthesized response.completed:\n{s}"
+        );
+        // Subsequent flush is a no-op (idempotent terminator).
+        let again = r.flush();
+        assert!(again.is_empty(), "flush should be idempotent");
     }
 }

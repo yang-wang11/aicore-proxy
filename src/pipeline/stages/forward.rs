@@ -169,17 +169,25 @@ pub(crate) async fn forward_non_streaming(
                 let status = resp.status();
                 let headers = resp.headers().clone();
                 let bytes = resp.bytes().await.unwrap_or_default();
+                let mut body_rewritten = false;
                 let final_bytes = if env.flavor == ApiFlavor::OpenAiResponses {
-                    crate::transformers::openai_responses_response::synthesize(&bytes)
-                        .map_err(|e| Error::Internal(format!("responses synth: {e}")))?
+                    body_rewritten = true;
+                    crate::transformers::openai_responses_response::synthesize(&bytes).map_err(
+                        |e| {
+                            tracing::warn!(
+                                error = %e,
+                                "responses synth: upstream Chat Completions body could not be parsed"
+                            );
+                            Error::Internal(format!("responses synth: {e}"))
+                        },
+                    )?
                 } else {
                     bytes
                 };
                 let mut builder = Response::builder().status(status);
                 for (k, v) in headers.iter() {
                     if is_hop_by_hop(k.as_str())
-                        || (env.flavor == ApiFlavor::OpenAiResponses
-                            && k.as_str().eq_ignore_ascii_case("content-length"))
+                        || (body_rewritten && k.as_str().eq_ignore_ascii_case("content-length"))
                     {
                         continue;
                     }

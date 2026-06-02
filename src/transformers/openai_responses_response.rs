@@ -102,7 +102,7 @@ fn build_usage(usage: Option<&Value>) -> Value {
     let tt = u
         .and_then(|m| m.get("total_tokens"))
         .and_then(Value::as_u64)
-        .unwrap_or(pt + ct);
+        .unwrap_or(pt.saturating_add(ct));
     json!({
         "input_tokens": pt,
         "input_tokens_details": {"cached_tokens": 0},
@@ -113,12 +113,15 @@ fn build_usage(usage: Option<&Value>) -> Value {
 }
 
 fn uuid_like() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    format!("{:x}", nanos)
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!("{:x}{:x}", nanos, n)
 }
 
 #[cfg(test)]
@@ -200,5 +203,29 @@ mod tests {
         let out = synthesize(chat).unwrap();
         let v = parse(&out);
         assert_eq!(v["status"], "incomplete");
+    }
+
+    #[test]
+    fn multiple_tool_calls_get_unique_ids() {
+        let chat = br#"{
+            "id":"x","created":1,"model":"m",
+            "choices":[{
+                "index":0,
+                "message":{"role":"assistant","content":null,"tool_calls":[
+                    {"id":"call_a","type":"function","function":{"name":"f","arguments":"{}"}},
+                    {"id":"call_b","type":"function","function":{"name":"g","arguments":"{}"}},
+                    {"id":"call_c","type":"function","function":{"name":"h","arguments":"{}"}}
+                ]},
+                "finish_reason":"tool_calls"
+            }],
+            "usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}
+        }"#;
+        let out = synthesize(chat).unwrap();
+        let v = parse(&out);
+        let output = v["output"].as_array().unwrap();
+        assert_eq!(output.len(), 3);
+        let ids: std::collections::HashSet<&str> =
+            output.iter().map(|i| i["id"].as_str().unwrap()).collect();
+        assert_eq!(ids.len(), 3, "function_call ids must be unique");
     }
 }

@@ -144,9 +144,18 @@ pub struct OpenAiResponsesPipeline;
 
 #[async_trait]
 impl Pipeline for OpenAiResponsesPipeline {
-    async fn handle(&self, _ctx: &Context, _env: RequestEnvelope) -> Result<Response, Error> {
-        Err(Error::Internal(
-            "OpenAiResponsesPipeline not implemented yet (Tranche D Task 5/6)".into(),
-        ))
+    async fn handle(&self, ctx: &Context, env: RequestEnvelope) -> Result<Response, Error> {
+        let mut state = PS::default();
+        Validate.run(ctx, &env, &mut state).await?;
+        MapAndResolve.run(ctx, &env, &mut state).await?;
+        TransformRequest.run(ctx, &env, &mut state).await?;
+        let mut resp = if state.stream {
+            forward_streaming(ctx, &env, &mut state).await?
+        } else {
+            forward_non_streaming(ctx, &env, &mut state).await?
+        };
+        resp.extensions_mut()
+            .insert(RequestMeta::from_state(env.flavor, &state));
+        Ok(resp)
     }
 }

@@ -66,7 +66,7 @@ where
                 .unwrap_or_default();
             let flavor = meta
                 .flavor
-                .map(|f| format!("{:?}", f))
+                .map(|f| f.to_string())
                 .unwrap_or_else(|| "-".into());
             let model = meta
                 .model

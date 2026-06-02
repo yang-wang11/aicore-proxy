@@ -32,6 +32,7 @@ pub struct Pipelines {
     pub openai_chat: Arc<dyn Pipeline>,
     pub anthropic_messages: Arc<dyn Pipeline>,
     pub models: Arc<dyn Pipeline>,
+    pub openai_responses: Arc<dyn Pipeline>,
 }
 
 /// No-op pipeline used as a compile-time placeholder until T17 wires up real
@@ -53,6 +54,7 @@ impl Pipelines {
             openai_chat: Arc::new(NopPipeline),
             anthropic_messages: Arc::new(NopPipeline),
             models: Arc::new(NopPipeline),
+            openai_responses: Arc::new(NopPipeline),
         })
     }
 
@@ -62,6 +64,7 @@ impl Pipelines {
             openai_chat: Arc::new(OpenAiChatPipeline),
             anthropic_messages: Arc::new(AnthropicMessagesPipeline),
             models: Arc::new(ModelsPipeline),
+            openai_responses: Arc::new(OpenAiResponsesPipeline),
         })
     }
 }
@@ -134,5 +137,16 @@ impl Pipeline for ModelsPipeline {
         resp.extensions_mut()
             .insert(RequestMeta::from_state(env.flavor, &state));
         Ok(resp)
+    }
+}
+
+pub struct OpenAiResponsesPipeline;
+
+#[async_trait]
+impl Pipeline for OpenAiResponsesPipeline {
+    async fn handle(&self, _ctx: &Context, _env: RequestEnvelope) -> Result<Response, Error> {
+        Err(Error::Internal(
+            "OpenAiResponsesPipeline not implemented yet (Tranche D Task 5/6)".into(),
+        ))
     }
 }

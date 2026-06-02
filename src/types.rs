@@ -6,6 +6,18 @@ use std::fmt;
 pub enum ApiFlavor {
     OpenAi,
     Anthropic,
+    OpenAiResponses,
+}
+
+impl fmt::Display for ApiFlavor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let s = match self {
+            ApiFlavor::OpenAi => "openai",
+            ApiFlavor::Anthropic => "anthropic",
+            ApiFlavor::OpenAiResponses => "openai_responses",
+        };
+        f.write_str(s)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -13,6 +25,7 @@ pub enum RouteKind {
     OpenAiChat,
     AnthropicMessages,
     Models,
+    OpenAiResponses,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -73,5 +86,16 @@ mod tests {
     fn api_flavor_eq() {
         assert_eq!(ApiFlavor::OpenAi, ApiFlavor::OpenAi);
         assert_ne!(ApiFlavor::OpenAi, ApiFlavor::Anthropic);
+    }
+
+    #[test]
+    fn openai_responses_flavor_is_distinct() {
+        assert_ne!(ApiFlavor::OpenAi, ApiFlavor::OpenAiResponses);
+        assert_ne!(ApiFlavor::Anthropic, ApiFlavor::OpenAiResponses);
+    }
+
+    #[test]
+    fn openai_responses_route_kind_is_distinct() {
+        assert_ne!(RouteKind::OpenAiChat, RouteKind::OpenAiResponses);
     }
 }

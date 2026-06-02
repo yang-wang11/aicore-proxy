@@ -112,7 +112,7 @@ impl IntoResponse for Error {
         let err_type = self.error_type_str();
         let message = self.user_message();
         let body = match self.flavor() {
-            ApiFlavor::OpenAi => json!({
+            ApiFlavor::OpenAi | ApiFlavor::OpenAiResponses => json!({
                 "error": { "type": err_type, "message": message }
             }),
             ApiFlavor::Anthropic => json!({

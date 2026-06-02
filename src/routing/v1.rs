@@ -30,6 +30,10 @@ pub fn router(ctx: Context) -> Router {
             post(anthropic_messages).route_layer(middleware::from_fn(stamp_anthropic)),
         )
         .route(
+            "/v1/responses",
+            post(openai_responses).route_layer(middleware::from_fn(stamp_responses)),
+        )
+        .route(
             "/v1/models",
             get(models).route_layer(middleware::from_fn(stamp_openai)),
         )
@@ -44,6 +48,11 @@ async fn stamp_openai(mut req: Request, next: Next) -> Response {
 
 async fn stamp_anthropic(mut req: Request, next: Next) -> Response {
     req.extensions_mut().insert(ApiFlavor::Anthropic);
+    next.run(req).await
+}
+
+async fn stamp_responses(mut req: Request, next: Next) -> Response {
+    req.extensions_mut().insert(ApiFlavor::OpenAiResponses);
     next.run(req).await
 }
 
@@ -100,6 +109,20 @@ async fn anthropic_messages(State(ctx): State<Context>, req: Request) -> Result<
         &ctx,
     );
     let pipe: Arc<dyn Pipeline> = ctx.pipelines.anthropic_messages.clone();
+    pipe.handle(&ctx, env).await
+}
+
+async fn openai_responses(State(ctx): State<Context>, req: Request) -> Result<Response, Error> {
+    let (parts, body) = req.into_parts();
+    let bytes = read_body_bytes(body, ApiFlavor::OpenAiResponses).await?;
+    let env = envelope(
+        ApiFlavor::OpenAiResponses,
+        RouteKind::OpenAiResponses,
+        parts.headers,
+        bytes,
+        &ctx,
+    );
+    let pipe: Arc<dyn Pipeline> = ctx.pipelines.openai_responses.clone();
     pipe.handle(&ctx, env).await
 }
 

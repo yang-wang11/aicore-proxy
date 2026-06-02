@@ -450,7 +450,9 @@ fn build_streaming_response(
     builder = builder.header("Content-Type", "text/event-stream");
     for (k, v) in headers.iter() {
         let lk = k.as_str().to_ascii_lowercase();
-        if lk == "content-type" || is_hop_by_hop(&lk) {
+        // Always drop Content-Length: the reframer changes body size, and for
+        // pass-through OpenAI streaming the length is also unknown at this point.
+        if lk == "content-type" || lk == "content-length" || is_hop_by_hop(&lk) {
             continue;
         }
         builder = builder.header(k, v);

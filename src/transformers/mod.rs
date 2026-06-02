@@ -2,3 +2,4 @@
 
 pub mod anthropic_request;
 pub mod anthropic_stream;
+pub mod openai_responses_request;

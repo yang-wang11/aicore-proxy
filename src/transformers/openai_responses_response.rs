@@ -2,6 +2,7 @@
 //!
 //! Spec: docs/superpowers/specs/2026-06-01-aicore-proxy-tranche-d-design.md
 
+use crate::transformers::id_gen::random_id;
 use bytes::Bytes;
 use serde_json::{json, Map, Value};
 
@@ -55,7 +56,7 @@ fn build_output_and_status(obj: &Map<String, Value>) -> (Vec<Value>, &'static st
         if !content.is_empty() {
             items.push(json!({
                 "type": "message",
-                "id": format!("msg_{}", uuid_like()),
+                "id": format!("msg_{}", random_id()),
                 "role": "assistant",
                 "content": [{"type": "output_text", "text": content}]
             }));
@@ -74,7 +75,7 @@ fn build_output_and_status(obj: &Map<String, Value>) -> (Vec<Value>, &'static st
                 .unwrap_or_else(|| json!(""));
             items.push(json!({
                 "type": "function_call",
-                "id": format!("fc_{}", uuid_like()),
+                "id": format!("fc_{}", random_id()),
                 "call_id": id,
                 "name": name,
                 "arguments": arguments,
@@ -110,18 +111,6 @@ fn build_usage(usage: Option<&Value>) -> Value {
         "output_tokens_details": {"reasoning_tokens": 0},
         "total_tokens": tt
     })
-}
-
-fn uuid_like() -> String {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    use std::time::{SystemTime, UNIX_EPOCH};
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-    format!("{:x}{:x}", nanos, n)
 }
 
 #[cfg(test)]

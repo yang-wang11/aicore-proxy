@@ -187,6 +187,7 @@ pub(crate) async fn forward_non_streaming(
                 let mut builder = Response::builder().status(status);
                 for (k, v) in headers.iter() {
                     if is_hop_by_hop(k.as_str())
+                        || is_sensitive_response_header(k.as_str())
                         || (body_rewritten && k.as_str().eq_ignore_ascii_case("content-length"))
                         || (body_rewritten && k.as_str().eq_ignore_ascii_case("content-type"))
                     {
@@ -265,6 +266,18 @@ fn is_hop_by_hop(name: &str) -> bool {
             | "trailers"
             | "transfer-encoding"
             | "upgrade"
+    )
+}
+
+fn is_sensitive_response_header(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "authorization"
+            | "set-cookie"
+            | "cookie"
+            | "www-authenticate"
+            | "proxy-authenticate"
+            | "x-api-key"
     )
 }
 
@@ -383,23 +396,18 @@ fn build_streaming_response(
                                 Ok(g.push(&chunk))
                             }
                             Err(e) => {
-                                // Per design doc: response.completed is the hard
-                                // terminator — Codex's SSE loop hangs without it.
-                                // Flush terminal events before surfacing the error.
-                                // Reframer.flush() now synthesizes a minimal
-                                // response.created → response.completed sequence
-                                // even when no upstream chunks were processed,
-                                // so final_bytes is always non-empty here on the
-                                // first error; on subsequent errors completed
-                                // short-circuits flush() to empty and we surface
-                                // the error.
+                                // Upstream stream error mid-flight: emit response.failed
+                                // so the client sees a non-success terminator and operators
+                                // can distinguish broken streams from successful ones.
                                 let mut g = reframer.lock().await;
-                                let final_bytes = g.flush();
-                                tracing::warn!(
+                                let err_msg = e.to_string();
+                                let final_bytes = g.flush_with_error(&err_msg);
+                                tracing::error!(
                                     error = %e,
-                                    "upstream stream error — flushing reframer terminal events"
+                                    "upstream stream error — emitting response.failed terminator"
                                 );
                                 if final_bytes.is_empty() {
+                                    // Already terminated; surface the error directly.
                                     Err(std::io::Error::new(std::io::ErrorKind::Other, e))
                                 } else {
                                     Ok(final_bytes)
@@ -465,7 +473,11 @@ fn build_streaming_response(
         let lk = k.as_str().to_ascii_lowercase();
         // Always drop Content-Length: the reframer changes body size, and for
         // pass-through OpenAI streaming the length is also unknown at this point.
-        if lk == "content-type" || lk == "content-length" || is_hop_by_hop(&lk) {
+        if lk == "content-type"
+            || lk == "content-length"
+            || is_hop_by_hop(&lk)
+            || is_sensitive_response_header(&lk)
+        {
             continue;
         }
         builder = builder.header(k, v);
@@ -529,6 +541,37 @@ mod tests {
             let d = backoff(20, 100, 5_000);
             let ms = d.as_millis() as u64;
             assert!((2_500..=5_000).contains(&ms), "saturated cap: got {ms}");
+        }
+    }
+
+    #[test]
+    fn sensitive_response_headers_are_stripped() {
+        // Verify that headers which could leak upstream auth/cookies are blocked.
+        for header in &[
+            "authorization",
+            "Authorization",
+            "set-cookie",
+            "Set-Cookie",
+            "cookie",
+            "Cookie",
+            "www-authenticate",
+            "WWW-Authenticate",
+            "proxy-authenticate",
+            "Proxy-Authenticate",
+            "x-api-key",
+            "X-Api-Key",
+        ] {
+            assert!(
+                is_sensitive_response_header(header),
+                "{header} should be stripped from upstream→client response"
+            );
+        }
+        // Safe headers should pass through.
+        for header in &["content-type", "x-request-id", "x-correlation-id"] {
+            assert!(
+                !is_sensitive_response_header(header),
+                "{header} should NOT be stripped"
+            );
         }
     }
 }

@@ -4,7 +4,19 @@
 
 use bytes::Bytes;
 use serde_json::{json, Value};
-use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Cap on accumulated content per stream (text or per-tool-call args).
+/// On overflow we still emit deltas to the client but stop accumulating
+/// the cumulative copy used for the terminal `output_item.done` event,
+/// and flip a per-stream `truncated` flag so the terminal status reports
+/// `incomplete` instead of `completed`.
+const MAX_ACCUMULATED_BYTES: usize = 1024 * 1024; // 1 MiB
+
+/// Selects which terminal event shape `emit_terminal` should produce.
+enum TerminalKind {
+    Completed { usage: Option<Value> },
+    Failed { message: String },
+}
 
 #[derive(Default)]
 pub struct ResponsesReframer {
@@ -18,6 +30,8 @@ pub struct ResponsesReframer {
     completed: bool,
     /// Buffered partial line carried across chunk boundaries.
     pending: String,
+    /// Set when accumulated_text or any accumulated_args exceeds MAX_ACCUMULATED_BYTES.
+    truncated: bool,
 }
 
 #[derive(Default)]
@@ -89,7 +103,35 @@ impl ResponsesReframer {
             if !self.sent_created {
                 self.ensure_created(&mut out, &Value::Null);
             }
-            self.emit_terminal(&mut out, None);
+            self.emit_terminal(&mut out, TerminalKind::Completed { usage: None });
+        }
+        Bytes::from(out)
+    }
+
+    /// Like flush(), but emits a `response.failed`-shaped terminal sequence
+    /// instead of `response.completed`. Idempotent (no-op once `completed`).
+    /// Used when upstream stream errors mid-flight so the client sees a
+    /// non-success terminator and operators see a clear failure event.
+    pub fn flush_with_error(&mut self, error_message: &str) -> Bytes {
+        if self.completed {
+            return Bytes::new();
+        }
+        let mut out = Vec::new();
+        // Try to interpret any buffered partial line before the terminal.
+        if !self.pending.is_empty() {
+            let pending = std::mem::take(&mut self.pending);
+            self.process_sse_line(&pending, &mut out);
+        }
+        if !self.completed {
+            if !self.sent_created {
+                self.ensure_created(&mut out, &Value::Null);
+            }
+            self.emit_terminal(
+                &mut out,
+                TerminalKind::Failed {
+                    message: error_message.to_string(),
+                },
+            );
         }
         Bytes::from(out)
     }
@@ -104,7 +146,7 @@ impl ResponsesReframer {
             return;
         }
         if payload == "[DONE]" {
-            self.emit_terminal(out, None);
+            self.emit_terminal(out, TerminalKind::Completed { usage: None });
             return;
         }
         let Ok(v) = serde_json::from_str::<Value>(payload) else {
@@ -114,8 +156,10 @@ impl ResponsesReframer {
     }
 
     fn emit_event(out: &mut Vec<u8>, event: &Value) {
+        let payload =
+            serde_json::to_vec(event).expect("emitting Value built from json! macro is infallible");
         out.extend_from_slice(b"data: ");
-        out.extend_from_slice(&serde_json::to_vec(event).unwrap_or_default());
+        out.extend_from_slice(&payload);
         out.extend_from_slice(b"\n\n");
     }
 
@@ -161,7 +205,7 @@ impl ResponsesReframer {
 
         if finish.is_some() {
             let usage = v.get("usage").cloned();
-            self.emit_terminal(out, usage);
+            self.emit_terminal(out, TerminalKind::Completed { usage });
         }
     }
 
@@ -186,7 +230,18 @@ impl ResponsesReframer {
             out,
             &json!({"type":"response.output_text.delta","delta":content}),
         );
-        self.accumulated_text.push_str(content);
+        // Accumulate up to the cap; once exceeded, flip truncated and stop storing.
+        if !self.truncated {
+            if self.accumulated_text.len() + content.len() <= MAX_ACCUMULATED_BYTES {
+                self.accumulated_text.push_str(content);
+            } else {
+                self.truncated = true;
+                tracing::warn!(
+                    total_bytes = self.accumulated_text.len() + content.len(),
+                    "responses reframer truncated accumulated content"
+                );
+            }
+        }
     }
 
     fn process_tool_call_delta(&mut self, delta: &Value, out: &mut Vec<u8>) {
@@ -198,12 +253,12 @@ impl ResponsesReframer {
             while self.active_tool_calls.len() <= idx {
                 self.active_tool_calls.push(ActiveToolCall::default());
             }
-            Self::merge_tool_call_fields(&mut self.active_tool_calls[idx], tc);
+            Self::merge_tool_call_fields(&mut self.active_tool_calls[idx], tc, &mut self.truncated);
             Self::flush_tool_call_events(&mut self.active_tool_calls[idx], out);
         }
     }
 
-    fn merge_tool_call_fields(active: &mut ActiveToolCall, tc: &Value) {
+    fn merge_tool_call_fields(active: &mut ActiveToolCall, tc: &Value, truncated: &mut bool) {
         if let Some(id) = tc.get("id").and_then(Value::as_str) {
             if active.call_id.is_empty() {
                 active.call_id = id.to_string();
@@ -223,7 +278,18 @@ impl ResponsesReframer {
                     active.pending_args.push_str(args);
                 } else {
                     // Buffer pre-add args; replay as one combined delta on add.
-                    active.accumulated_args.push_str(args);
+                    // Accumulate up to the cap; once exceeded, stop storing.
+                    if !*truncated {
+                        if active.accumulated_args.len() + args.len() <= MAX_ACCUMULATED_BYTES {
+                            active.accumulated_args.push_str(args);
+                        } else {
+                            *truncated = true;
+                            tracing::warn!(
+                                total_bytes = active.accumulated_args.len() + args.len(),
+                                "responses reframer truncated accumulated content"
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -236,7 +302,7 @@ impl ResponsesReframer {
             if active.call_id.is_empty() || active.name.is_empty() {
                 return;
             }
-            active.item_id = format!("fc_{}", nano_id());
+            active.item_id = format!("fc_{}", crate::transformers::id_gen::random_id());
             Self::emit_event(
                 out,
                 &json!({
@@ -279,10 +345,11 @@ impl ResponsesReframer {
         }
     }
 
-    fn emit_terminal(&mut self, out: &mut Vec<u8>, usage: Option<Value>) {
+    fn emit_terminal(&mut self, out: &mut Vec<u8>, kind: TerminalKind) {
         if self.completed {
             return;
         }
+        // Emit output_item.done for any accumulated message content.
         if self.sent_message_added {
             Self::emit_event(
                 out,
@@ -290,13 +357,14 @@ impl ResponsesReframer {
                     "type":"response.output_item.done",
                     "item":{
                         "type":"message",
-                        "id": format!("msg_{}", nano_id()),
+                        "id": format!("msg_{}", crate::transformers::id_gen::random_id()),
                         "role":"assistant",
                         "content":[{"type":"output_text","text": self.accumulated_text.clone()}]
                     }
                 }),
             );
         }
+        // Emit output_item.done for all active tool calls so accumulated content isn't lost.
         for active in std::mem::take(&mut self.active_tool_calls) {
             if !active.added_emitted {
                 continue;
@@ -315,7 +383,40 @@ impl ResponsesReframer {
                 }),
             );
         }
-        Self::emit_event(out, &Self::build_completed(&self.response_id, usage));
+        // Emit the terminal event based on kind.
+        match kind {
+            TerminalKind::Completed { usage } => {
+                let event = if self.truncated {
+                    json!({
+                        "type": "response.completed",
+                        "response": {
+                            "id": self.response_id,
+                            "status": "incomplete",
+                            "incomplete_details": {"reason": "max_output_tokens"},
+                            "end_turn": true
+                        }
+                    })
+                } else {
+                    Self::build_completed(&self.response_id, usage)
+                };
+                Self::emit_event(out, &event);
+            }
+            TerminalKind::Failed { message } => {
+                Self::emit_event(
+                    out,
+                    &json!({
+                        "type": "response.failed",
+                        "response": {
+                            "id": self.response_id,
+                            "object": "response",
+                            "model": self.model,
+                            "status": "failed",
+                            "error": {"message": message}
+                        }
+                    }),
+                );
+            }
+        }
         self.completed = true;
     }
 
@@ -343,17 +444,6 @@ impl ResponsesReframer {
     }
 }
 
-fn nano_id() -> String {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let n = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let c = COUNTER.fetch_add(1, Ordering::Relaxed);
-    format!("{:x}{:x}", n, c)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -364,6 +454,13 @@ mod tests {
             s.push_str(std::str::from_utf8(c).unwrap());
         }
         s
+    }
+
+    fn parse_sse_events(s: &str) -> Vec<Value> {
+        s.split("\n\n")
+            .filter_map(|frame| frame.strip_prefix("data: "))
+            .filter_map(|payload| serde_json::from_str::<Value>(payload).ok())
+            .collect()
     }
 
     #[test]
@@ -386,6 +483,7 @@ mod tests {
             r.flush(),
         ];
         let s = join(&out);
+        // Substring assertions (preserved from original).
         assert!(
             s.contains("\"type\":\"response.created\""),
             "missing response.created\n{s}"
@@ -402,6 +500,53 @@ mod tests {
         assert!(s.contains("\"type\":\"response.completed\""));
         assert!(s.contains("\"input_tokens\":5"));
         assert!(s.contains("\"output_tokens\":3"));
+
+        // Ordering and count assertions.
+        let events = parse_sse_events(&s);
+        let types: Vec<&str> = events.iter().filter_map(|e| e["type"].as_str()).collect();
+
+        // Exactly one response.created and one response.completed.
+        assert_eq!(
+            types.iter().filter(|&&t| t == "response.created").count(),
+            1,
+            "expected exactly one response.created"
+        );
+        assert_eq!(
+            types.iter().filter(|&&t| t == "response.completed").count(),
+            1,
+            "expected exactly one response.completed"
+        );
+
+        // response.created before output_item.added.
+        let created_pos = types.iter().position(|&t| t == "response.created").unwrap();
+        let added_pos = types
+            .iter()
+            .position(|&t| t == "response.output_item.added")
+            .unwrap();
+        assert!(
+            created_pos < added_pos,
+            "response.created must precede output_item.added"
+        );
+
+        // output_item.added before output_item.done.
+        let done_pos = types
+            .iter()
+            .position(|&t| t == "response.output_item.done")
+            .unwrap();
+        assert!(
+            added_pos < done_pos,
+            "output_item.added must precede output_item.done"
+        );
+
+        // output_text.delta events appear between output_item.added and output_item.done.
+        let first_delta_pos = types
+            .iter()
+            .position(|&t| t == "response.output_text.delta")
+            .unwrap();
+        assert!(
+            added_pos < first_delta_pos && first_delta_pos < done_pos,
+            "output_text.delta must appear between output_item.added and output_item.done"
+        );
     }
 
     #[test]
@@ -420,6 +565,7 @@ mod tests {
             r.flush(),
         ];
         let s = join(&out);
+        // Substring assertions (preserved from original).
         assert!(s.contains("\"type\":\"response.output_item.added\""));
         assert!(s.contains("\"type\":\"function_call\""));
         assert!(s.contains("\"call_id\":\"call_1\""));
@@ -429,6 +575,53 @@ mod tests {
         assert!(s.contains("\"type\":\"response.output_item.done\""));
         assert!(s.contains("\"arguments\":\"{\\\"cmd\\\":\\\"ls\\\"}\""));
         assert!(s.contains("\"type\":\"response.completed\""));
+
+        // Ordering and count assertions.
+        let events = parse_sse_events(&s);
+        let types: Vec<&str> = events.iter().filter_map(|e| e["type"].as_str()).collect();
+
+        // Exactly one response.created and one response.completed.
+        assert_eq!(
+            types.iter().filter(|&&t| t == "response.created").count(),
+            1,
+            "expected exactly one response.created"
+        );
+        assert_eq!(
+            types.iter().filter(|&&t| t == "response.completed").count(),
+            1,
+            "expected exactly one response.completed"
+        );
+
+        // response.created before output_item.added.
+        let created_pos = types.iter().position(|&t| t == "response.created").unwrap();
+        let added_pos = types
+            .iter()
+            .position(|&t| t == "response.output_item.added")
+            .unwrap();
+        assert!(
+            created_pos < added_pos,
+            "response.created must precede output_item.added"
+        );
+
+        // output_item.added before output_item.done.
+        let done_pos = types
+            .iter()
+            .position(|&t| t == "response.output_item.done")
+            .unwrap();
+        assert!(
+            added_pos < done_pos,
+            "output_item.added must precede output_item.done"
+        );
+
+        // custom_tool_call_input.delta events appear between output_item.added and output_item.done.
+        let first_delta_pos = types
+            .iter()
+            .position(|&t| t == "response.custom_tool_call_input.delta")
+            .unwrap();
+        assert!(
+            added_pos < first_delta_pos && first_delta_pos < done_pos,
+            "custom_tool_call_input.delta must appear between output_item.added and output_item.done"
+        );
     }
 
     #[test]
@@ -510,5 +703,76 @@ mod tests {
         // Subsequent flush is a no-op (idempotent terminator).
         let again = r.flush();
         assert!(again.is_empty(), "flush should be idempotent");
+    }
+
+    #[test]
+    fn flush_with_error_emits_response_failed() {
+        let mut r = ResponsesReframer::new();
+        // Push one normal chunk so response.created is emitted.
+        r.push(br#"data: {"id":"chatcmpl-err","model":"gpt-4o","choices":[{"index":0,"delta":{"role":"assistant","content":"Hi"},"finish_reason":null}]}
+
+"#);
+        let err_bytes = r.flush_with_error("connection reset");
+        let s = std::str::from_utf8(&err_bytes).unwrap();
+
+        assert!(
+            s.contains("\"type\":\"response.failed\""),
+            "expected response.failed, got:\n{s}"
+        );
+        assert!(
+            s.contains("connection reset"),
+            "expected error message in output, got:\n{s}"
+        );
+        assert!(
+            !s.contains("\"type\":\"response.completed\""),
+            "response.completed must NOT appear on error path, got:\n{s}"
+        );
+
+        // Idempotent: second call returns empty.
+        let again = r.flush_with_error("again");
+        assert!(again.is_empty(), "flush_with_error must be idempotent");
+    }
+
+    #[test]
+    fn accumulated_text_cap_triggers_truncated_status() {
+        // Use a small inline cap for the test by feeding chunks that sum to > 1 MiB.
+        // We feed 1025 chunks of 1024 bytes each (just over 1 MiB total).
+        let mut r = ResponsesReframer::new();
+
+        // Send the first chunk to establish response.created.
+        let first = format!(
+            "data: {{\"id\":\"c\",\"model\":\"m\",\"choices\":[{{\"index\":0,\"delta\":{{\"role\":\"assistant\",\"content\":{:?}}},\"finish_reason\":null}}]}}\n\n",
+            "x".repeat(1024)
+        );
+        r.push(first.as_bytes());
+
+        // Feed 1025 more 1024-byte chunks — total > 1 MiB.
+        let chunk_content = "y".repeat(1024);
+        let chunk = format!(
+            "data: {{\"id\":\"c\",\"model\":\"m\",\"choices\":[{{\"index\":0,\"delta\":{{\"content\":{:?}}},\"finish_reason\":null}}]}}\n\n",
+            chunk_content
+        );
+        for _ in 0..1025 {
+            r.push(chunk.as_bytes());
+        }
+
+        // Now flush — should produce status: "incomplete".
+        let flush_bytes = r.flush();
+        let s = std::str::from_utf8(&flush_bytes).unwrap();
+
+        let events = parse_sse_events(s);
+        let completed = events
+            .iter()
+            .find(|e| {
+                e["type"].as_str() == Some("response.completed")
+                    || e["type"].as_str() == Some("response.failed")
+            })
+            .expect("expected a terminal event");
+
+        assert_eq!(
+            completed["response"]["status"].as_str(),
+            Some("incomplete"),
+            "expected status=incomplete on truncation, got: {completed}"
+        );
     }
 }

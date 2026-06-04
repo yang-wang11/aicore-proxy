@@ -254,7 +254,11 @@ impl ResponsesReframer {
                 self.active_tool_calls.push(ActiveToolCall::default());
             }
             Self::merge_tool_call_fields(&mut self.active_tool_calls[idx], tc, &mut self.truncated);
-            Self::flush_tool_call_events(&mut self.active_tool_calls[idx], out);
+            Self::flush_tool_call_events(
+                &mut self.active_tool_calls[idx],
+                out,
+                &mut self.truncated,
+            );
         }
     }
 
@@ -275,7 +279,20 @@ impl ResponsesReframer {
         if let Some(args) = func.get("arguments").and_then(Value::as_str) {
             if !args.is_empty() {
                 if active.added_emitted {
-                    active.pending_args.push_str(args);
+                    // Buffer post-add args; flushed as deltas in flush_tool_call_events.
+                    // pending_args is bounded per-chunk (drained on every flush call), but
+                    // we still cap to defend against pathological streams that delay flush.
+                    if !*truncated {
+                        if active.pending_args.len() + args.len() <= MAX_ACCUMULATED_BYTES {
+                            active.pending_args.push_str(args);
+                        } else {
+                            *truncated = true;
+                            tracing::warn!(
+                                total_bytes = active.pending_args.len() + args.len(),
+                                "responses reframer truncated accumulated content"
+                            );
+                        }
+                    }
                 } else {
                     // Buffer pre-add args; replay as one combined delta on add.
                     // Accumulate up to the cap; once exceeded, stop storing.
@@ -297,7 +314,11 @@ impl ResponsesReframer {
 
     /// Emit `output_item.added` once both `call_id` and `name` are known, then
     /// flush any buffered or pending argument fragments as deltas.
-    fn flush_tool_call_events(active: &mut ActiveToolCall, out: &mut Vec<u8>) {
+    fn flush_tool_call_events(
+        active: &mut ActiveToolCall,
+        out: &mut Vec<u8>,
+        truncated: &mut bool,
+    ) {
         if !active.added_emitted {
             if active.call_id.is_empty() || active.name.is_empty() {
                 return;
@@ -341,7 +362,18 @@ impl ResponsesReframer {
                     "delta": delta,
                 }),
             );
-            active.accumulated_args.push_str(&delta);
+            // Re-merge into accumulated_args under the same cap as the pre-add path.
+            if !*truncated {
+                if active.accumulated_args.len() + delta.len() <= MAX_ACCUMULATED_BYTES {
+                    active.accumulated_args.push_str(&delta);
+                } else {
+                    *truncated = true;
+                    tracing::warn!(
+                        total_bytes = active.accumulated_args.len() + delta.len(),
+                        "responses reframer truncated accumulated content"
+                    );
+                }
+            }
         }
     }
 
@@ -386,6 +418,7 @@ impl ResponsesReframer {
         // Emit the terminal event based on kind.
         match kind {
             TerminalKind::Completed { usage } => {
+                let usage_obj = Self::build_usage(usage.as_ref());
                 let event = if self.truncated {
                     json!({
                         "type": "response.completed",
@@ -393,11 +426,15 @@ impl ResponsesReframer {
                             "id": self.response_id,
                             "status": "incomplete",
                             "incomplete_details": {"reason": "max_output_tokens"},
+                            "usage": usage_obj,
                             "end_turn": true
                         }
                     })
                 } else {
-                    Self::build_completed(&self.response_id, usage)
+                    json!({
+                        "type":"response.completed",
+                        "response":{"id": self.response_id, "usage": usage_obj, "end_turn": true}
+                    })
                 };
                 Self::emit_event(out, &event);
             }
@@ -411,7 +448,11 @@ impl ResponsesReframer {
                             "object": "response",
                             "model": self.model,
                             "status": "failed",
-                            "error": {"message": message}
+                            "error": {
+                                "type": "server_error",
+                                "code": "upstream_error",
+                                "message": message
+                            }
                         }
                     }),
                 );
@@ -420,8 +461,8 @@ impl ResponsesReframer {
         self.completed = true;
     }
 
-    fn build_completed(response_id: &str, usage: Option<Value>) -> Value {
-        let usage_obj = match usage.as_ref().and_then(Value::as_object) {
+    fn build_usage(usage: Option<&Value>) -> Value {
+        match usage.and_then(Value::as_object) {
             Some(u) => json!({
                 "input_tokens": u.get("prompt_tokens").and_then(Value::as_u64).unwrap_or(0),
                 "input_tokens_details": {"cached_tokens": 0},
@@ -436,11 +477,7 @@ impl ResponsesReframer {
                 "output_tokens_details": {"reasoning_tokens": 0},
                 "total_tokens": 0,
             }),
-        };
-        json!({
-            "type":"response.completed",
-            "response":{"id": response_id, "usage": usage_obj, "end_turn": true}
-        })
+        }
     }
 }
 
@@ -728,6 +765,28 @@ mod tests {
             "response.completed must NOT appear on error path, got:\n{s}"
         );
 
+        // error.code and error.type must be populated for client error handling.
+        let events = parse_sse_events(s);
+        let failed = events
+            .iter()
+            .find(|e| e["type"].as_str() == Some("response.failed"))
+            .expect("expected response.failed event");
+        assert_eq!(
+            failed["response"]["error"]["type"].as_str(),
+            Some("server_error"),
+            "error.type must be 'server_error', got: {failed}"
+        );
+        assert_eq!(
+            failed["response"]["error"]["code"].as_str(),
+            Some("upstream_error"),
+            "error.code must be 'upstream_error', got: {failed}"
+        );
+        assert_eq!(
+            failed["response"]["status"].as_str(),
+            Some("failed"),
+            "response.status must be 'failed', got: {failed}"
+        );
+
         // Idempotent: second call returns empty.
         let again = r.flush_with_error("again");
         assert!(again.is_empty(), "flush_with_error must be idempotent");
@@ -735,32 +794,29 @@ mod tests {
 
     #[test]
     fn accumulated_text_cap_triggers_truncated_status() {
-        // Use a small inline cap for the test by feeding chunks that sum to > 1 MiB.
-        // We feed 1025 chunks of 1024 bytes each (just over 1 MiB total).
+        // Feed >1 MiB of text content, then a finish_reason chunk with usage.
+        // Expect the terminal to flip to status: "incomplete" while preserving usage.
         let mut r = ResponsesReframer::new();
-
-        // Send the first chunk to establish response.created.
-        let first = format!(
-            "data: {{\"id\":\"c\",\"model\":\"m\",\"choices\":[{{\"index\":0,\"delta\":{{\"role\":\"assistant\",\"content\":{:?}}},\"finish_reason\":null}}]}}\n\n",
-            "x".repeat(1024)
-        );
-        r.push(first.as_bytes());
-
-        // Feed 1025 more 1024-byte chunks — total > 1 MiB.
         let chunk_content = "y".repeat(1024);
         let chunk = format!(
             "data: {{\"id\":\"c\",\"model\":\"m\",\"choices\":[{{\"index\":0,\"delta\":{{\"content\":{:?}}},\"finish_reason\":null}}]}}\n\n",
             chunk_content
         );
+        let first = format!(
+            "data: {{\"id\":\"c\",\"model\":\"m\",\"choices\":[{{\"index\":0,\"delta\":{{\"role\":\"assistant\",\"content\":{:?}}},\"finish_reason\":null}}]}}\n\n",
+            "x".repeat(1024)
+        );
+        let mut all = vec![r.push(first.as_bytes())];
         for _ in 0..1025 {
-            r.push(chunk.as_bytes());
+            all.push(r.push(chunk.as_bytes()));
         }
+        all.push(r.push(br#"data: {"id":"c","model":"m","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":7,"completion_tokens":13,"total_tokens":20}}
 
-        // Now flush — should produce status: "incomplete".
-        let flush_bytes = r.flush();
-        let s = std::str::from_utf8(&flush_bytes).unwrap();
+"#));
+        all.push(r.flush());
+        let s = join(&all);
 
-        let events = parse_sse_events(s);
+        let events = parse_sse_events(&s);
         let completed = events
             .iter()
             .find(|e| {
@@ -773,6 +829,81 @@ mod tests {
             completed["response"]["status"].as_str(),
             Some("incomplete"),
             "expected status=incomplete on truncation, got: {completed}"
+        );
+        // Usage must be preserved on the truncated-incomplete terminal.
+        assert_eq!(
+            completed["response"]["usage"]["input_tokens"].as_u64(),
+            Some(7),
+            "input_tokens must be preserved on truncated terminal: {completed}"
+        );
+        assert_eq!(
+            completed["response"]["usage"]["output_tokens"].as_u64(),
+            Some(13),
+            "output_tokens must be preserved on truncated terminal: {completed}"
+        );
+        assert_eq!(
+            completed["response"]["usage"]["total_tokens"].as_u64(),
+            Some(20),
+            "total_tokens must be preserved on truncated terminal: {completed}"
+        );
+    }
+
+    #[test]
+    fn tool_call_pending_args_cap_after_added() {
+        // After output_item.added has fired (id+name known), further args arrive
+        // via the post-add `pending_args` path. Verify that path also respects the
+        // 1 MiB cap so adversarial streams cannot OOM the proxy.
+        let mut r = ResponsesReframer::new();
+        // First chunk: id + name → triggers output_item.added.
+        r.push(br#"data: {"id":"c","model":"m","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"shell","arguments":""}}]},"finish_reason":null}]}
+
+"#);
+        // Now feed many post-add arg chunks summing to > 1 MiB.
+        let big_chunk = "z".repeat(1024);
+        let chunk_tmpl = format!(
+            "data: {{\"id\":\"c\",\"model\":\"m\",\"choices\":[{{\"index\":0,\"delta\":{{\"tool_calls\":[{{\"index\":0,\"function\":{{\"arguments\":{:?}}}}}]}},\"finish_reason\":null}}]}}\n\n",
+            big_chunk
+        );
+        for _ in 0..1100 {
+            r.push(chunk_tmpl.as_bytes());
+        }
+        // Finish.
+        let mut all = vec![r.push(
+            br#"data: {"id":"c","model":"m","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}
+
+"#,
+        )];
+        all.push(r.flush());
+        let s = join(&all);
+
+        let events = parse_sse_events(&s);
+        let terminal = events
+            .iter()
+            .find(|e| {
+                e["type"].as_str() == Some("response.completed")
+                    || e["type"].as_str() == Some("response.failed")
+            })
+            .expect("expected a terminal event");
+
+        // pending_args overflow must flip the truncated flag.
+        assert_eq!(
+            terminal["response"]["status"].as_str(),
+            Some("incomplete"),
+            "expected status=incomplete on pending_args overflow, got: {terminal}"
+        );
+
+        // The tool call's done event must carry args bounded by the cap.
+        let done = events
+            .iter()
+            .find(|e| {
+                e["type"].as_str() == Some("response.output_item.done")
+                    && e["item"]["type"].as_str() == Some("function_call")
+            })
+            .expect("expected function_call done event");
+        let args_len = done["item"]["arguments"].as_str().unwrap_or("").len();
+        assert!(
+            args_len <= MAX_ACCUMULATED_BYTES,
+            "accumulated_args must be bounded by 1 MiB cap, got {args_len} bytes"
         );
     }
 }

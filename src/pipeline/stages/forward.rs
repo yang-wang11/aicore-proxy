@@ -270,15 +270,42 @@ fn is_hop_by_hop(name: &str) -> bool {
 }
 
 fn is_sensitive_response_header(name: &str) -> bool {
-    matches!(
-        name.to_ascii_lowercase().as_str(),
+    let lower = name.to_ascii_lowercase();
+    // Exact-match secrets, auth-bearing, and infra/internal headers.
+    let exact = matches!(
+        lower.as_str(),
         "authorization"
             | "set-cookie"
             | "cookie"
             | "www-authenticate"
             | "proxy-authenticate"
             | "x-api-key"
-    )
+            | "server"
+            // AWS / Bedrock infra-only routing identifiers (NOT bedrock content
+            // headers — those are part of the streaming contract and must pass
+            // through). Be specific: a blanket `x-amzn-` prefix would strip
+            // `x-amzn-bedrock-content-type` and break SSE clients.
+            | "x-amzn-requestid"
+            | "x-amzn-trace-id"
+            | "x-amzn-errormessage"
+            | "x-amzn-errortype"
+            | "x-amz-cf-id"
+            | "x-amz-request-id"
+            | "x-amz-id-2"
+            // SAP AI Core upstream fingerprints. Not secrets, but they reveal
+            // backend identity and timing in the same class as the AWS infra
+            // headers above. Empirically observed leaking on every successful
+            // upstream response during behavioral validation.
+            // (`x-request-id` is intentionally NOT in this list — it's a
+            // generic correlation header that legitimate clients rely on.)
+            | "ai-inference-id"
+            | "ai-scenario"
+            | "x-upstream-service-time"
+    );
+    // Prefix-match: SAP AI Core internals and Cloud Foundry routing — neither
+    // is part of any client-visible API contract.
+    let prefix = lower.starts_with("x-aicore-") || lower.starts_with("x-vcap-");
+    exact || prefix
 }
 
 // ---------- streaming forward ----------
@@ -546,7 +573,7 @@ mod tests {
 
     #[test]
     fn sensitive_response_headers_are_stripped() {
-        // Verify that headers which could leak upstream auth/cookies are blocked.
+        // Verify that headers which could leak upstream auth/cookies/internals are blocked.
         for header in &[
             "authorization",
             "Authorization",
@@ -560,14 +587,45 @@ mod tests {
             "Proxy-Authenticate",
             "x-api-key",
             "X-Api-Key",
+            "server",
+            "Server",
+            "x-aicore-trace-id",
+            "X-AICORE-Internal",
+            "x-vcap-request-id",
+            "X-Vcap-Foo",
+            "x-amzn-requestid",
+            "X-Amzn-Trace-Id",
+            "x-amzn-errortype",
+            "x-amz-cf-id",
+            "X-Amz-Request-Id",
+            "x-amz-id-2",
+            // SAP AI Core upstream fingerprints — empirically leaked during
+            // behavioral validation against the live tenant.
+            "ai-inference-id",
+            "AI-Inference-Id",
+            "ai-scenario",
+            "AI-Scenario",
+            "x-upstream-service-time",
+            "X-Upstream-Service-Time",
         ] {
             assert!(
                 is_sensitive_response_header(header),
                 "{header} should be stripped from upstream→client response"
             );
         }
-        // Safe headers should pass through.
-        for header in &["content-type", "x-request-id", "x-correlation-id"] {
+        // Legitimate headers must NOT be stripped — including Bedrock SSE
+        // contract headers and `x-amz-*` content headers that are part of
+        // request/response semantics, not infrastructure routing.
+        for header in &[
+            "content-type",
+            "content-length",
+            "x-request-id",
+            "x-correlation-id",
+            "x-ratelimit-remaining",
+            // Bedrock streaming contract — must pass through.
+            "x-amzn-bedrock-content-type",
+            "X-Amzn-Bedrock-Invocation-Latency",
+        ] {
             assert!(
                 !is_sensitive_response_header(header),
                 "{header} should NOT be stripped"

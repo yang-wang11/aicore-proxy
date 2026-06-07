@@ -14,7 +14,12 @@ pub enum AuthFailure {
 
 #[derive(Debug, Error)]
 pub enum Error {
-    #[error("config error: {0}")]
+    // Internal-detail variants: Display NEVER renders the inner string so that
+    // accidental `error = %e` log sites cannot leak upstream bodies, secrets,
+    // or other sensitive context. The inner string is reachable via the
+    // `internal_detail()` accessor, used by `IntoResponse` for server-side
+    // structured logging only.
+    #[error("config error")]
     Config(String),
 
     #[error("auth failure: {kind:?}")]
@@ -33,7 +38,7 @@ pub enum Error {
         flavor: ApiFlavor,
     },
 
-    #[error("transform error: {0}")]
+    #[error("transform error")]
     Transform(String),
 
     #[error("timeout after {0:?}")]
@@ -42,7 +47,7 @@ pub enum Error {
     #[error("bad request: {message}")]
     BadRequest { message: String, flavor: ApiFlavor },
 
-    #[error("internal: {0}")]
+    #[error("internal error")]
     Internal(String),
 
     #[error("service unavailable: {message}")]
@@ -50,6 +55,31 @@ pub enum Error {
 }
 
 impl Error {
+    /// Returns the variant kind as a stable string — used in logs in place of
+    /// `Discriminant<Error>` (which formats as opaque `Discriminant(N)`).
+    fn kind_str(&self) -> &'static str {
+        match self {
+            Error::Config(_) => "config",
+            Error::Auth { .. } => "auth",
+            Error::ModelNotFound(_) => "model_not_found",
+            Error::Upstream { .. } => "upstream",
+            Error::Transform(_) => "transform",
+            Error::Timeout(_) => "timeout",
+            Error::BadRequest { .. } => "bad_request",
+            Error::Internal(_) => "internal",
+            Error::ServiceUnavailable { .. } => "service_unavailable",
+        }
+    }
+
+    /// Internal detail string for the redacted variants — used for
+    /// **server-side** structured logging only. Never returned to clients.
+    fn internal_detail(&self) -> Option<&str> {
+        match self {
+            Error::Config(s) | Error::Transform(s) | Error::Internal(s) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+
     fn flavor(&self) -> ApiFlavor {
         match self {
             Error::Auth { flavor, .. }
@@ -101,7 +131,11 @@ impl Error {
             Error::Timeout(d) => format!("upstream timeout after {:?}", d),
             Error::Upstream { status, .. } => format!("upstream returned {}", status.as_u16()),
             Error::ServiceUnavailable { message, .. } => message.clone(),
-            Error::Config(s) | Error::Transform(s) | Error::Internal(s) => s.clone(),
+            // Never leak internal details to clients — log them server-side and
+            // return a generic message. The full string is logged in `IntoResponse`.
+            Error::Config(_) | Error::Transform(_) | Error::Internal(_) => {
+                "internal server error".into()
+            }
         }
     }
 }
@@ -110,6 +144,15 @@ impl IntoResponse for Error {
     fn into_response(self) -> Response {
         let status = self.http_status();
         let err_type = self.error_type_str();
+        // Log the full error server-side BEFORE we map to the redacted client message.
+        if let Some(detail) = self.internal_detail() {
+            tracing::error!(kind = self.kind_str(), detail = %detail, "internal error");
+        } else if let Error::Upstream {
+            status: ust, body, ..
+        } = &self
+        {
+            tracing::warn!(status = %ust, body_len = body.len(), "upstream error");
+        }
         let message = self.user_message();
         let body = match self.flavor() {
             ApiFlavor::OpenAi | ApiFlavor::OpenAiResponses => json!({
@@ -121,5 +164,58 @@ impl IntoResponse for Error {
             }),
         };
         (status, Json(body)).into_response()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Display MUST NOT leak the inner string of redacted variants — this is
+    /// the contract that `error = %e` log sites rely on.
+    #[test]
+    fn display_does_not_leak_internal_inner_string() {
+        let secret = "BEARER_LEAK_eyJhbGciOiJI";
+        for err in [
+            Error::Internal(format!("token fetch returned 401: {secret}")),
+            Error::Config(format!("client_secret={secret}")),
+            Error::Transform(format!("upstream body: {secret}")),
+        ] {
+            let displayed = format!("{err}");
+            assert!(
+                !displayed.contains(secret),
+                "Display leaked secret in {displayed:?}"
+            );
+        }
+    }
+
+    /// `user_message()` returns the generic client-facing message — never the
+    /// raw inner string.
+    #[test]
+    fn user_message_is_generic_for_redacted_variants() {
+        let err = Error::Internal("token fetch returned 401: BODY".into());
+        assert_eq!(err.user_message(), "internal server error");
+    }
+
+    /// Variant kind labels are stable strings, not opaque discriminant values.
+    #[test]
+    fn kind_str_returns_stable_labels() {
+        assert_eq!(Error::Internal("x".into()).kind_str(), "internal");
+        assert_eq!(Error::Config("x".into()).kind_str(), "config");
+        assert_eq!(Error::Transform("x".into()).kind_str(), "transform");
+        assert_eq!(
+            Error::ModelNotFound("x".into()).kind_str(),
+            "model_not_found"
+        );
+    }
+
+    /// `internal_detail()` exposes the raw string for server-side logging only.
+    #[test]
+    fn internal_detail_exposes_inner_only_for_redacted_variants() {
+        assert_eq!(
+            Error::Internal("hello".into()).internal_detail(),
+            Some("hello")
+        );
+        assert_eq!(Error::ModelNotFound("m".into()).internal_detail(), None);
     }
 }

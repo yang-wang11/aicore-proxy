@@ -1,15 +1,32 @@
 use serde::Deserialize;
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct ApiKeyEntry {
     pub key: String,
     #[serde(default)]
     pub label: Option<String>,
 }
 
-#[derive(Debug, Clone, Default)]
+impl std::fmt::Debug for ApiKeyEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ApiKeyEntry")
+            .field("key", &"<redacted>")
+            .field("label", &self.label)
+            .finish()
+    }
+}
+
+#[derive(Clone, Default)]
 pub struct ApiKeyPool {
     keys: Vec<ApiKeyEntry>,
+}
+
+impl std::fmt::Debug for ApiKeyPool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ApiKeyPool")
+            .field("len", &self.keys.len())
+            .finish()
+    }
 }
 
 impl ApiKeyPool {
@@ -38,5 +55,33 @@ impl ApiKeyPool {
 
     pub fn iter_keys(&self) -> impl Iterator<Item = &str> {
         self.keys.iter().map(|e| e.key.as_str())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn debug_redacts_api_key_entry() {
+        let entry = ApiKeyEntry {
+            key: "sk-LEAK-abc123".into(),
+            label: Some("local-dev".into()),
+        };
+        let dbg = format!("{entry:?}");
+        assert!(
+            !dbg.contains("sk-LEAK"),
+            "ApiKeyEntry debug leaked key: {dbg}"
+        );
+        assert!(dbg.contains("<redacted>"));
+        assert!(dbg.contains("local-dev"), "label should still appear");
+    }
+
+    #[test]
+    fn debug_redacts_api_key_pool() {
+        let pool = ApiKeyPool::parse(r#"[{"key":"sk-LEAK-1"},{"key":"sk-LEAK-2"}]"#).unwrap();
+        let dbg = format!("{pool:?}");
+        assert!(!dbg.contains("sk-LEAK"), "pool debug leaked key: {dbg}");
+        assert!(dbg.contains("len: 2"));
     }
 }

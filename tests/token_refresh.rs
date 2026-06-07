@@ -49,6 +49,17 @@ async fn bootstrap_propagates_4xx_as_error() {
         Duration::from_secs(60),
     );
     let err = refresher.bootstrap().await.expect_err("must fail");
-    let msg = format!("{err}");
-    assert!(msg.contains("401") || msg.contains("auth"));
+    // Display MUST NOT leak the upstream body (security contract: see
+    // `src/error.rs` — `Error::Internal` Display renders only "internal error").
+    // We therefore check Debug (not Display) for the propagated detail.
+    let displayed = format!("{err}");
+    assert!(
+        !displayed.contains("bad creds") && !displayed.contains("401"),
+        "Display leaked upstream body/status: {displayed}"
+    );
+    let debugged = format!("{err:?}");
+    assert!(
+        debugged.contains("401"),
+        "Debug should retain status for diagnostics: {debugged}"
+    );
 }

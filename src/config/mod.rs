@@ -8,7 +8,7 @@ use serde::Deserialize;
 use std::time::Duration;
 use url::Url;
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct Config {
     pub aicore: AicoreConfig,
     #[serde(default = "Defaults::port")]
@@ -64,7 +64,7 @@ pub struct Config {
     pub model_mapper_rules_path: String,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct AicoreConfig {
     #[serde(alias = "AICORE_CLIENT_ID")]
     pub client_id: String,
@@ -76,6 +76,31 @@ pub struct AicoreConfig {
     pub base_url: Url,
     #[serde(default = "Defaults::resource_group")]
     pub resource_group: String,
+}
+
+impl std::fmt::Debug for AicoreConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AicoreConfig")
+            .field("client_id", &self.client_id)
+            .field("client_secret", &"<redacted>")
+            .field("auth_url", &self.auth_url.as_str())
+            .field("base_url", &self.base_url.as_str())
+            .field("resource_group", &self.resource_group)
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for Config {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Config")
+            .field("aicore", &self.aicore)
+            .field("port", &self.port)
+            .field("host", &self.host)
+            .field("log_level", &self.log_level)
+            .field("log_format", &self.log_format)
+            .field("api_keys", &"<redacted>")
+            .finish_non_exhaustive()
+    }
 }
 
 pub struct Defaults;
@@ -294,7 +319,7 @@ impl Config {
 
 /// JSON shape of `AICORE_BINDING_SECRET` — the Cloud Foundry / K8s service
 /// binding format. We translate it to our internal nesting.
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 struct BindingSecret {
     clientid: String,
     clientsecret: String,
@@ -302,6 +327,18 @@ struct BindingSecret {
     serviceurls: ServiceUrls,
     #[serde(default)]
     resource_group: Option<String>,
+}
+
+impl std::fmt::Debug for BindingSecret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BindingSecret")
+            .field("clientid", &self.clientid)
+            .field("clientsecret", &"<redacted>")
+            .field("url", &self.url)
+            .field("serviceurls", &self.serviceurls)
+            .field("resource_group", &self.resource_group)
+            .finish()
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -327,7 +364,25 @@ impl BindingSecret {
 
 fn deserialize_url<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Url, D::Error> {
     let s = String::deserialize(de)?;
-    Url::parse(&s).map_err(serde::de::Error::custom)
+    let url = Url::parse(&s).map_err(serde::de::Error::custom)?;
+    // Require https for SAP AI Core endpoints — except for localhost loopback,
+    // which is permitted for tests and local fakes.
+    let scheme = url.scheme();
+    let is_loopback = match url.host() {
+        Some(url::Host::Domain(d)) => d.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Ipv4(addr)) => addr.is_loopback(),
+        Some(url::Host::Ipv6(addr)) => addr.is_loopback(),
+        None => false,
+    };
+    if scheme != "https" && !(scheme == "http" && is_loopback) {
+        // NOTE: do not include host/URL in the error message — these flow into
+        // `ConfigError::Figment` and then into startup logs; URLs may carry
+        // tenant identifiers that should not appear in operator logs.
+        return Err(serde::de::Error::custom(format!(
+            "URL must use https (got scheme '{scheme}')"
+        )));
+    }
+    Ok(url)
 }
 
 fn deserialize_api_keys<'de, D: serde::Deserializer<'de>>(de: D) -> Result<ApiKeyPool, D::Error> {
@@ -479,5 +534,133 @@ mod tests {
             Err(ConfigError::Missing(s)) => assert_eq!(s, "MODEL_MAPPER_RULES_PATH"),
             other => panic!("expected Missing(MODEL_MAPPER_RULES_PATH), got {:?}", other),
         }
+    }
+
+    fn set_required_env() {
+        std::env::set_var("AICORE_CLIENT_ID", "id");
+        std::env::set_var("AICORE_CLIENT_SECRET", "secret");
+        std::env::set_var(
+            "AICORE_OPENAI_PATH_TEMPLATE",
+            "/v2/inference/deployments/{deployment_id}/chat/completions",
+        );
+        std::env::set_var(
+            "AICORE_ANTHROPIC_PATH_TEMPLATE",
+            "/v2/inference/deployments/{deployment_id}/invoke",
+        );
+        std::env::set_var("AICORE_AI_RESOURCE_GROUP", "default");
+        std::env::set_var("MODEL_MAPPER_RULES_PATH", "/tmp/rules.json");
+        std::env::remove_var("API_KEYS");
+        std::env::remove_var("AICORE_BINDING_SECRET");
+    }
+
+    #[test]
+    fn rejects_http_for_remote_host() {
+        let _guard = lock_env();
+        set_required_env();
+        std::env::set_var("AICORE_AUTH_URL", "http://auth.example/oauth/token");
+        std::env::set_var("AICORE_BASE_URL", "https://api.example");
+        match Config::load() {
+            Err(ConfigError::Figment(_)) => {}
+            other => panic!("expected Figment scheme rejection, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn allows_http_for_localhost() {
+        let _guard = lock_env();
+        set_required_env();
+        std::env::set_var("AICORE_AUTH_URL", "http://localhost:8080/oauth/token");
+        std::env::set_var("AICORE_BASE_URL", "http://127.0.0.1:9090");
+        let cfg = Config::load().expect("localhost http allowed");
+        assert_eq!(cfg.aicore.auth_url.scheme(), "http");
+        assert_eq!(cfg.aicore.base_url.scheme(), "http");
+    }
+
+    #[test]
+    fn allows_http_for_ipv6_loopback() {
+        let _guard = lock_env();
+        set_required_env();
+        std::env::set_var("AICORE_AUTH_URL", "http://[::1]:8080/oauth/token");
+        std::env::set_var("AICORE_BASE_URL", "http://[::1]:9090");
+        let cfg = Config::load().expect("ipv6 loopback http allowed");
+        assert_eq!(cfg.aicore.auth_url.scheme(), "http");
+        assert_eq!(cfg.aicore.base_url.scheme(), "http");
+    }
+
+    #[test]
+    fn url_rejection_message_does_not_include_host() {
+        // Tenant info can live in URLs — error messages must not echo them
+        // because they propagate into startup logs.
+        let _guard = lock_env();
+        set_required_env();
+        std::env::set_var(
+            "AICORE_AUTH_URL",
+            "http://tenant-secret-abc.example/oauth/token",
+        );
+        std::env::set_var("AICORE_BASE_URL", "https://api.example");
+        match Config::load() {
+            Err(ConfigError::Figment(msg)) => {
+                assert!(
+                    !msg.contains("tenant-secret-abc"),
+                    "rejection message leaked host: {msg}"
+                );
+            }
+            other => panic!("expected Figment scheme rejection, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn debug_redacts_client_secret() {
+        let cfg = AicoreConfig {
+            client_id: "id-public".into(),
+            client_secret: "super-secret-value".into(),
+            auth_url: url::Url::parse("https://auth.example/oauth/token").unwrap(),
+            base_url: url::Url::parse("https://api.example").unwrap(),
+            resource_group: "default".into(),
+        };
+        let dbg = format!("{cfg:?}");
+        assert!(dbg.contains("<redacted>"), "debug missing redaction: {dbg}");
+        assert!(
+            !dbg.contains("super-secret-value"),
+            "debug leaked secret: {dbg}"
+        );
+        assert!(dbg.contains("id-public"), "debug should keep client_id");
+    }
+
+    #[test]
+    fn debug_redacts_binding_secret() {
+        let bs = BindingSecret {
+            clientid: "id-public".into(),
+            clientsecret: "binding-secret-value".into(),
+            url: "https://auth.example".into(),
+            serviceurls: ServiceUrls {
+                ai_api_url: "https://api.example".into(),
+            },
+            resource_group: None,
+        };
+        let dbg = format!("{bs:?}");
+        assert!(
+            !dbg.contains("binding-secret-value"),
+            "debug leaked binding secret: {dbg}"
+        );
+        assert!(dbg.contains("<redacted>"));
+    }
+
+    #[cfg(feature = "test-helpers")]
+    #[test]
+    fn debug_redacts_config_api_keys_field() {
+        let mut cfg = Config::test_default();
+        cfg.api_keys = ApiKeyPool::parse(r#"[{"key":"sk-LEAK","label":"l1"}]"#).unwrap();
+        let dbg = format!("{cfg:?}");
+        assert!(
+            !dbg.contains("sk-LEAK"),
+            "config debug leaked api key: {dbg}"
+        );
+        // The aicore field embeds AicoreConfig — its client_secret must also
+        // not appear via Config's transitive Debug.
+        assert!(
+            !dbg.contains("test-client-secret"),
+            "config debug leaked aicore secret: {dbg}"
+        );
     }
 }

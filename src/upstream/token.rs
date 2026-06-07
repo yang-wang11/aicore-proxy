@@ -4,18 +4,36 @@ use serde::Deserialize;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct TokenSnapshot {
     pub access_token: String,
     pub expires_at: Instant,
 }
 
-#[derive(Debug, Deserialize)]
+impl std::fmt::Debug for TokenSnapshot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TokenSnapshot")
+            .field("access_token", &"<redacted>")
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
+}
+
+#[derive(Deserialize)]
 struct TokenResponse {
     access_token: String,
     expires_in: u64,
+}
+
+impl std::fmt::Debug for TokenResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TokenResponse")
+            .field("access_token", &"<redacted>")
+            .field("expires_in", &self.expires_in)
+            .finish()
+    }
 }
 
 #[derive(Clone)]
@@ -25,6 +43,20 @@ pub struct TokenRefresher {
     client_id: String,
     client_secret: String,
     safety_buffer: Duration,
+}
+
+impl std::fmt::Debug for TokenRefresher {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Defense-in-depth: if a future contributor wraps `TokenRefresher` in
+        // a `#[derive(Debug)]` struct (e.g. `Context`), the client secret
+        // must not leak via that transitive Debug.
+        f.debug_struct("TokenRefresher")
+            .field("auth_url", &self.auth_url.as_str())
+            .field("client_id", &self.client_id)
+            .field("client_secret", &"<redacted>")
+            .field("safety_buffer", &self.safety_buffer)
+            .finish()
+    }
 }
 
 impl TokenRefresher {
@@ -60,9 +92,9 @@ impl TokenRefresher {
         let status = resp.status();
         if !status.is_success() {
             let body = resp.text().await.unwrap_or_default();
-            return Err(Error::Internal(format!(
-                "token fetch returned {status}: {body}"
-            )));
+            warn!(%status, body_len = body.len(), "token fetch failed");
+            debug!(%status, body = %body, "token fetch error body (debug only)");
+            return Err(Error::Internal(format!("token fetch returned {status}")));
         }
         let parsed: TokenResponse = resp
             .json()
@@ -116,5 +148,36 @@ impl TokenRefresher {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn debug_redacts_token_snapshot() {
+        let snap = TokenSnapshot {
+            access_token: "ACCESS_TOKEN_LEAK".into(),
+            expires_at: Instant::now(),
+        };
+        let dbg = format!("{snap:?}");
+        assert!(!dbg.contains("ACCESS_TOKEN_LEAK"), "leaked: {dbg}");
+        assert!(dbg.contains("<redacted>"));
+    }
+
+    #[test]
+    fn debug_redacts_token_refresher() {
+        let r = TokenRefresher::new(
+            reqwest::Client::new(),
+            url::Url::parse("https://auth.example/oauth/token").unwrap(),
+            "id-public".into(),
+            "CLIENT_SECRET_LEAK".into(),
+            Duration::from_secs(60),
+        );
+        let dbg = format!("{r:?}");
+        assert!(!dbg.contains("CLIENT_SECRET_LEAK"), "leaked: {dbg}");
+        assert!(dbg.contains("<redacted>"));
+        assert!(dbg.contains("id-public"));
     }
 }

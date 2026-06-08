@@ -19,6 +19,30 @@ pub fn transform(body: &[u8]) -> Result<Bytes, TransformError> {
     let value: Value = serde_json::from_slice(body)?;
     let obj = value.as_object().ok_or(TransformError::NotAnObject)?;
 
+    // DIAGNOSTIC: log the shape of every incoming responses body. Stays at
+    // debug level so it doesn't pollute production INFO logs but is available
+    // via LOG_LEVEL=debug when troubleshooting client-shape mismatches.
+    let input_kind = match obj.get("input") {
+        None => "absent",
+        Some(Value::Null) => "null",
+        Some(Value::Bool(_)) => "bool",
+        Some(Value::Number(_)) => "number",
+        Some(Value::String(_)) => "string",
+        Some(Value::Array(_)) => "array",
+        Some(Value::Object(_)) => "object",
+    };
+    let body_preview = truncate_for_log(
+        std::str::from_utf8(body).unwrap_or("<non-utf8>"),
+        512,
+    );
+    tracing::debug!(
+        target: "aicore_proxy::responses_diag",
+        input_kind,
+        keys = ?obj.keys().collect::<Vec<_>>(),
+        body_preview = %body_preview,
+        "incoming /v1/responses body"
+    );
+
     let mut out = Map::new();
 
     if let Some(model) = obj.get("model") {
@@ -32,6 +56,24 @@ pub fn transform(body: &[u8]) -> Result<Bytes, TransformError> {
     }
     if let Some(p) = obj.get("parallel_tool_calls") {
         out.insert("parallel_tool_calls".into(), p.clone());
+    }
+    // Sampling parameters: pass through to Chat Completions verbatim.
+    if let Some(t) = obj.get("temperature") {
+        out.insert("temperature".into(), t.clone());
+    }
+    if let Some(p) = obj.get("top_p") {
+        out.insert("top_p".into(), p.clone());
+    }
+    // max_output_tokens (Responses API) → max_completion_tokens (Chat Completions on
+    // SAP api-version 2024-10-21+). Without this rename, AI Core rejects gpt-5 family
+    // requests because the legacy `max_tokens` field is not accepted either.
+    if let Some(m) = obj.get("max_output_tokens") {
+        out.insert("max_completion_tokens".into(), m.clone());
+    }
+    // Streaming requests must opt into usage chunks; otherwise the terminal
+    // response.completed event reports zero tokens.
+    if obj.get("stream").and_then(Value::as_bool).unwrap_or(false) {
+        out.insert("stream_options".into(), json!({"include_usage": true}));
     }
 
     let mut messages: Vec<Value> = Vec::new();
@@ -53,7 +95,21 @@ pub fn transform(body: &[u8]) -> Result<Bytes, TransformError> {
         Some(Value::String(s)) => {
             messages.push(json!({"role": "user", "content": s}));
         }
-        Some(_) => return Err(TransformError::BadInput),
+        Some(other) => {
+            let kind = match other {
+                Value::Null => "null",
+                Value::Bool(_) => "bool",
+                Value::Number(_) => "number",
+                Value::Object(_) => "object",
+                Value::String(_) | Value::Array(_) => unreachable!(),
+            };
+            tracing::debug!(
+                input_kind = kind,
+                input_preview = %truncate_for_log(&other.to_string(), 256),
+                "responses input is neither string nor array — rejecting"
+            );
+            return Err(TransformError::BadInput);
+        }
         None => {}
     }
 
@@ -87,24 +143,43 @@ fn translate_tools(obj: &Map<String, Value>, out: &mut Map<String, Value>) {
     };
     let translated: Vec<Value> = tools
         .iter()
-        .map(|t| {
-            let Some(o) = t.as_object() else {
-                return t.clone();
-            };
-            let mut function_obj = Map::new();
-            if let Some(n) = o.get("name") {
-                function_obj.insert("name".into(), n.clone());
+        .filter_map(|t| {
+            let o = t.as_object()?;
+            // Drop non-function tool variants per design doc §"Out of scope":
+            // web_search_call, image_generation_call, local_shell_call, custom_tool_call,
+            // web_search, web_search_preview, code_interpreter, file_search,
+            // computer_use_preview. AI Core's gpt-5 family rejects these tool types
+            // outright (e.g. "tools not allowed for model 'gpt-5.4': custom and
+            // tool_search"); silently dropping mirrors the codex-sap-setup proxy's
+            // SKIP behavior.
+            let tool_type = o.get("type").and_then(Value::as_str).unwrap_or("function");
+            if tool_type != "function" {
+                tracing::debug!(
+                    tool_type,
+                    "dropping non-function tool variant — only function tools are forwarded"
+                );
+                return None;
             }
+            // A function tool with no name is malformed; drop rather than emit
+            // a `"name": null` Chat tool that AI Core would also reject.
+            let name = o.get("name").and_then(Value::as_str)?;
+            if name.is_empty() {
+                return None;
+            }
+            let mut function_obj = Map::new();
+            function_obj.insert("name".into(), Value::String(name.into()));
             if let Some(d) = o.get("description") {
                 function_obj.insert("description".into(), d.clone());
             }
             if let Some(p) = o.get("parameters") {
                 function_obj.insert("parameters".into(), p.clone());
             }
-            json!({"type": "function", "function": Value::Object(function_obj)})
+            Some(json!({"type": "function", "function": Value::Object(function_obj)}))
         })
         .collect();
-    out.insert("tools".into(), Value::Array(translated));
+    if !translated.is_empty() {
+        out.insert("tools".into(), Value::Array(translated));
+    }
 }
 
 fn translate_input_item(item: &Value, messages: &mut Vec<Value>) -> Result<(), TransformError> {
@@ -115,15 +190,34 @@ fn translate_input_item(item: &Value, messages: &mut Vec<Value>) -> Result<(), T
         return Ok(());
     };
 
+    // DIAGNOSTIC: log every input item shape (debug only — pair with the
+    // body-level log above when chasing client-shape mismatches).
+    tracing::debug!(
+        target: "aicore_proxy::responses_diag",
+        item_type,
+        role = obj.get("role").and_then(|v| v.as_str()).unwrap_or("-"),
+        has_call_id = obj.get("call_id").is_some(),
+        has_name = obj.get("name").is_some(),
+        has_content = obj.get("content").is_some(),
+        keys = ?obj.keys().collect::<Vec<_>>(),
+        "input item"
+    );
+
     match item_type {
         "message" => {
             let role = obj.get("role").and_then(Value::as_str).unwrap_or("user");
-            if !matches!(role, "user" | "assistant" | "system") {
-                return Err(TransformError::BadInput);
-            }
+            // Codex CLI 0.84+ sends `role: "developer"` (Responses-API GPT-5
+            // role for high-priority system-style instructions). Chat
+            // Completions on SAP api-version 2024-10-21 has no `developer`
+            // role, so fold it into `system` — the closest semantic match.
+            let mapped_role = match role {
+                "user" | "assistant" | "system" => role,
+                "developer" => "system",
+                _ => return Err(TransformError::BadInput),
+            };
             let content = obj.get("content").cloned().unwrap_or(Value::Null);
             let translated_content = translate_message_content(&content);
-            messages.push(json!({"role": role, "content": translated_content}));
+            messages.push(json!({"role": mapped_role, "content": translated_content}));
         }
         "function_call" => {
             let call_id = obj
@@ -199,6 +293,18 @@ fn translate_message_content(content: &Value) -> Value {
             Value::Array(out)
         }
         other => other.clone(),
+    }
+}
+
+fn truncate_for_log(s: &str, max: usize) -> String {
+    if s.len() <= max {
+        s.to_string()
+    } else {
+        let mut end = max;
+        while !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        format!("{}…", &s[..end])
     }
 }
 
@@ -351,6 +457,25 @@ mod tests {
     }
 
     #[test]
+    fn developer_role_folds_into_system() {
+        // Codex CLI 0.84+ sends `role: "developer"` (Responses-API GPT-5 role).
+        // Chat Completions has no developer role, so we fold it into system.
+        let req = br#"{
+            "model":"gpt-5",
+            "input":[{
+                "type":"message","role":"developer",
+                "content":[{"type":"input_text","text":"Be precise."}]
+            }]
+        }"#;
+        let out = transform(req).unwrap();
+        let v = parse(&out);
+        let msgs = v["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0]["role"], "system");
+        assert_eq!(msgs[0]["content"][0]["text"], "Be precise.");
+    }
+
+    #[test]
     fn invalid_role_rejected() {
         let req = br#"{"model":"gpt-4o","input":[{"type":"message","role":"bogus","content":[{"type":"input_text","text":"hi"}]}]}"#;
         let result = transform(req);
@@ -362,5 +487,88 @@ mod tests {
         let req = br#"{"model":"gpt-4o","input":[{"type":"function_call","name":"shell","arguments":"{}"}]}"#;
         let result = transform(req);
         assert!(matches!(result, Err(TransformError::BadInput)));
+    }
+
+    #[test]
+    fn max_output_tokens_renamed_to_max_completion_tokens() {
+        // SAP api-version 2024-10-21+ rejects gpt-5 requests carrying the
+        // Responses-API field name; we must rename it on the wire.
+        let req = br#"{"model":"gpt-5","input":"hi","max_output_tokens":256}"#;
+        let v = parse(&transform(req).unwrap());
+        assert_eq!(v["max_completion_tokens"], 256);
+        assert!(v.get("max_output_tokens").is_none());
+    }
+
+    #[test]
+    fn temperature_and_top_p_pass_through() {
+        let req = br#"{"model":"gpt-4o","input":"hi","temperature":0.7,"top_p":0.9}"#;
+        let v = parse(&transform(req).unwrap());
+        assert_eq!(v["temperature"], 0.7);
+        assert_eq!(v["top_p"], 0.9);
+    }
+
+    #[test]
+    fn streaming_request_forces_stream_options_include_usage() {
+        // Without include_usage, the upstream Chat stream omits the usage
+        // chunk and the terminal response.completed event reports zero tokens.
+        let req = br#"{"model":"gpt-4o","input":"hi","stream":true}"#;
+        let v = parse(&transform(req).unwrap());
+        assert_eq!(v["stream_options"]["include_usage"], true);
+    }
+
+    #[test]
+    fn non_streaming_request_omits_stream_options() {
+        let req = br#"{"model":"gpt-4o","input":"hi"}"#;
+        let v = parse(&transform(req).unwrap());
+        assert!(v.get("stream_options").is_none());
+
+        let req2 = br#"{"model":"gpt-4o","input":"hi","stream":false}"#;
+        let v2 = parse(&transform(req2).unwrap());
+        assert!(v2.get("stream_options").is_none());
+    }
+
+    #[test]
+    fn non_function_tool_variants_are_dropped() {
+        // AI Core's gpt-5 family rejects these tool types outright. Drop them
+        // rather than forward a malformed Chat tool definition.
+        let req = br#"{
+            "model":"gpt-5","input":"hi",
+            "tools":[
+                {"type":"web_search_preview"},
+                {"type":"web_search"},
+                {"type":"code_interpreter"},
+                {"type":"file_search"},
+                {"type":"computer_use_preview"},
+                {"type":"local_shell"},
+                {"type":"custom","name":"freeform"},
+                {"type":"function","name":"shell","parameters":{"type":"object"}}
+            ]
+        }"#;
+        let v = parse(&transform(req).unwrap());
+        let tools = v["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 1, "only the function tool should survive: {v}");
+        assert_eq!(tools[0]["function"]["name"], "shell");
+    }
+
+    #[test]
+    fn tools_omitted_when_only_non_function_variants_present() {
+        // If the client sends only unsupported tool types, drop the tools array
+        // entirely rather than send `"tools": []` (which some Chat backends 400 on).
+        let req = br#"{
+            "model":"gpt-5","input":"hi",
+            "tools":[{"type":"web_search_preview"}]
+        }"#;
+        let v = parse(&transform(req).unwrap());
+        assert!(v.get("tools").is_none(), "expected tools omitted, got: {v}");
+    }
+
+    #[test]
+    fn function_tool_without_name_is_dropped() {
+        let req = br#"{
+            "model":"gpt-5","input":"hi",
+            "tools":[{"type":"function","description":"no name"}]
+        }"#;
+        let v = parse(&transform(req).unwrap());
+        assert!(v.get("tools").is_none());
     }
 }

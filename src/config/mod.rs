@@ -19,6 +19,10 @@ pub struct Config {
     pub log_level: String,
     #[serde(default = "Defaults::log_format")]
     pub log_format: String,
+    /// When true, request bodies are logged at `debug!` level (with credential
+    /// redaction). Off by default — debug-only knob, not for production.
+    #[serde(default)]
+    pub log_bodies: bool,
     #[serde(default = "Defaults::request_timeout_ms")]
     pub request_timeout_ms: u64,
     #[serde(default = "Defaults::total_deadline_ms")]
@@ -29,10 +33,7 @@ pub struct Config {
     pub token_safety_buffer_ms: u64,
     #[serde(default = "Defaults::ai_client_type")]
     pub ai_client_type: String,
-    #[serde(
-        deserialize_with = "deserialize_api_keys",
-        default = "ApiKeyPool::empty"
-    )]
+    #[serde(skip, default = "ApiKeyPool::empty")]
     pub api_keys: ApiKeyPool,
     #[serde(default = "Defaults::openai_path_template")]
     pub openai_path_template: String,
@@ -210,12 +211,16 @@ impl Config {
                         "HOST",
                         "LOG_LEVEL",
                         "LOG_FORMAT",
+                        "LOG_BODIES",
                         "REQUEST_TIMEOUT_MS",
                         "TOTAL_DEADLINE_MS",
                         "DEPLOYMENT_CACHE_TTL_MS",
                         "TOKEN_SAFETY_BUFFER_MS",
                         "AI_CLIENT_TYPE",
-                        "API_KEYS",
+                        // NOTE: API_KEYS is intentionally excluded here —
+                        // figment's Env provider coerces values starting with
+                        // `[` into a sequence. It is read directly from the
+                        // environment after extraction (see below).
                         "AICORE_OPENAI_PATH_TEMPLATE",
                         "AICORE_ANTHROPIC_PATH_TEMPLATE",
                         "AICORE_ANTHROPIC_STREAMING_PATH_TEMPLATE",
@@ -243,6 +248,12 @@ impl Config {
                     }),
             );
 
+        // API_KEYS is read directly from the environment AFTER figment
+        // extraction. Routing it through figment is fragile because its Env
+        // provider (and `Value::from(String)`) auto-coerce leading `[` into a
+        // sequence, which conflicts with our string-then-JSON-parse contract.
+        // Reading the env var here keeps the parse path simple and explicit.
+
         // Binding secret takes highest precedence (overrides env).
         if let Ok(raw) = std::env::var("AICORE_BINDING_SECRET") {
             let parsed: BindingSecret =
@@ -252,13 +263,19 @@ impl Config {
             ));
         }
 
-        let cfg = fig
+        let mut cfg = fig
             .extract::<Config>()
             .map_err(|e| ConfigError::Figment(e.to_string()))?;
 
-        if cfg.model_mapper_rules_path.is_empty() {
-            return Err(ConfigError::Missing("MODEL_MAPPER_RULES_PATH".into()));
+        if let Ok(raw) = std::env::var("API_KEYS") {
+            cfg.api_keys = ApiKeyPool::parse(&raw)
+                .map_err(|e| ConfigError::Figment(format!("API_KEYS: {e}")))?;
         }
+
+        // MODEL_MAPPER_RULES_PATH is now optional. When unset/empty, the
+        // mapper runs in identity mode: client `model` strings are treated
+        // as deployment IDs and resolved against the live catalog directly.
+        // Setting a path opens up legacy_upgrades + fallbacks rules.
 
         Ok(cfg)
     }
@@ -285,6 +302,7 @@ impl Config {
             host: Defaults::host(),
             log_level: Defaults::log_level(),
             log_format: Defaults::log_format(),
+            log_bodies: false,
             request_timeout_ms: Defaults::request_timeout_ms(),
             total_deadline_ms: Defaults::total_deadline_ms(),
             deployment_cache_ttl_ms: Defaults::deployment_cache_ttl_ms(),
@@ -383,11 +401,6 @@ fn deserialize_url<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Url, D::Er
         )));
     }
     Ok(url)
-}
-
-fn deserialize_api_keys<'de, D: serde::Deserializer<'de>>(de: D) -> Result<ApiKeyPool, D::Error> {
-    let s = String::deserialize(de)?;
-    ApiKeyPool::parse(&s).map_err(serde::de::Error::custom)
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -509,9 +522,11 @@ mod tests {
     }
 
     #[test]
-    fn missing_model_mapper_rules_path_returns_missing_error() {
+    fn missing_model_mapper_rules_path_loads_with_empty_string() {
+        // MODEL_MAPPER_RULES_PATH is optional; absence drops mapper into
+        // identity mode (handled in Context::new). Config::load itself
+        // must accept the unset case without erroring.
         let _guard = lock_env();
-        // Set all required vars.
         std::env::set_var("AICORE_AUTH_URL", "https://auth.example/oauth/token");
         std::env::set_var("AICORE_BASE_URL", "https://api.example");
         std::env::set_var("AICORE_CLIENT_ID", "id");
@@ -527,13 +542,10 @@ mod tests {
         std::env::set_var("AICORE_AI_RESOURCE_GROUP", "default");
         std::env::remove_var("API_KEYS");
         std::env::remove_var("AICORE_BINDING_SECRET");
-        // Explicitly absent — this is the var under test.
         std::env::remove_var("MODEL_MAPPER_RULES_PATH");
 
-        match Config::load() {
-            Err(ConfigError::Missing(s)) => assert_eq!(s, "MODEL_MAPPER_RULES_PATH"),
-            other => panic!("expected Missing(MODEL_MAPPER_RULES_PATH), got {:?}", other),
-        }
+        let cfg = Config::load().expect("config should load with no rules path");
+        assert!(cfg.model_mapper_rules_path.is_empty());
     }
 
     fn set_required_env() {

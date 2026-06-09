@@ -64,10 +64,15 @@ impl Context {
             .context("OAuth bootstrap failed")?;
         let tokens = Arc::new(ArcSwap::from_pointee(initial_token));
 
-        let mapper = Arc::new(
+        let mapper = Arc::new(if config.model_mapper_rules_path.is_empty() {
+            // Identity mode: no rules file. Client `model` is treated as a
+            // deployment id and resolved directly against the catalog.
+            tracing::info!("MODEL_MAPPER_RULES_PATH unset — running mapper in identity mode");
+            ModelMapper::empty()
+        } else {
             ModelMapper::from_file(&config.model_mapper_rules_path)
-                .context("model mapper load failed")?,
-        );
+                .context("model mapper load failed")?
+        });
 
         let catalog: Arc<ArcSwap<CatalogSnapshot>> =
             Arc::new(ArcSwap::new(CatalogSnapshot::empty()));

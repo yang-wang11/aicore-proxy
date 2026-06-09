@@ -151,7 +151,26 @@ impl IntoResponse for Error {
             status: ust, body, ..
         } = &self
         {
-            tracing::warn!(status = %ust, body_len = body.len(), "upstream error");
+            // Server-side log includes a truncated body preview so 4xx/5xx
+            // upstream failures (deployment EOL, model retired, malformed
+            // payload) are diagnosable without packet capture. Clients still
+            // receive the redacted user_message().
+            let preview = std::str::from_utf8(body).unwrap_or("<non-utf8>");
+            let preview = if preview.len() > 512 {
+                let mut end = 512;
+                while !preview.is_char_boundary(end) {
+                    end -= 1;
+                }
+                &preview[..end]
+            } else {
+                preview
+            };
+            tracing::warn!(
+                status = %ust,
+                body_len = body.len(),
+                body_preview = %preview,
+                "upstream error"
+            );
         }
         let message = self.user_message();
         let body = match self.flavor() {

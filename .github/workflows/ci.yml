@@ -3,7 +3,11 @@ name: ci
 on:
   push:
     branches: [main]
+    tags: ['v*']
   pull_request:
+
+permissions:
+  contents: write
 
 jobs:
   build-test:
@@ -22,3 +26,103 @@ jobs:
         run: cargo test --all-targets
       - name: build release
         run: cargo build --release
+
+  release:
+    name: release (${{ matrix.target }})
+    needs: build-test
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+            archive: tar.gz
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-latest
+            archive: tar.gz
+          - target: x86_64-apple-darwin
+            os: macos-13
+            archive: tar.gz
+          - target: aarch64-apple-darwin
+            os: macos-latest
+            archive: tar.gz
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            archive: zip
+    env:
+      VERSION: ${{ github.ref_name }}
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@1.83
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Install cross-compilation linker (aarch64-linux)
+        if: matrix.target == 'aarch64-unknown-linux-gnu'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu
+          mkdir -p .cargo
+          {
+            echo '[target.aarch64-unknown-linux-gnu]'
+            echo 'linker = "aarch64-linux-gnu-gcc"'
+          } >> .cargo/config.toml
+
+      - name: Build release binary
+        run: cargo build --release --locked --target "$TARGET"
+        shell: bash
+
+      - name: Package archive (unix)
+        if: matrix.archive == 'tar.gz'
+        shell: bash
+        run: |
+          name="aicore-proxy-${VERSION}-${TARGET}"
+          staging="dist/${name}"
+          mkdir -p "${staging}"
+          cp "target/${TARGET}/release/aicore-proxy" "${staging}/"
+          [ -f README.md ] && cp README.md "${staging}/" || true
+          for f in LICENSE LICENSE-MIT LICENSE-APACHE; do
+            [ -f "$f" ] && cp "$f" "${staging}/" || true
+          done
+          tar -C dist -czf "${name}.tar.gz" "${name}"
+          shasum -a 256 "${name}.tar.gz" > "${name}.tar.gz.sha256"
+          {
+            echo "ASSET=${name}.tar.gz"
+            echo "ASSET_SHA=${name}.tar.gz.sha256"
+          } >> "$GITHUB_ENV"
+
+      - name: Package archive (windows)
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        run: |
+          $version = $env:VERSION
+          $target = $env:TARGET
+          $name = "aicore-proxy-$version-$target"
+          $staging = "dist/$name"
+          New-Item -ItemType Directory -Force -Path $staging | Out-Null
+          Copy-Item "target/$target/release/aicore-proxy.exe" $staging
+          if (Test-Path README.md) { Copy-Item README.md $staging }
+          Get-ChildItem -Filter "LICENSE*" -ErrorAction SilentlyContinue | Copy-Item -Destination $staging
+          Compress-Archive -Path $staging -DestinationPath "$name.zip"
+          $hash = (Get-FileHash "$name.zip" -Algorithm SHA256).Hash.ToLower()
+          "$hash  $name.zip" | Out-File -Encoding ascii "$name.zip.sha256"
+          Add-Content -Path $env:GITHUB_ENV -Value "ASSET=$name.zip"
+          Add-Content -Path $env:GITHUB_ENV -Value "ASSET_SHA=$name.zip.sha256"
+
+      - name: Upload to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            ${{ env.ASSET }}
+            ${{ env.ASSET_SHA }}
+          generate_release_notes: true
+          draft: false
+          prerelease: ${{ contains(github.ref_name, '-') }}

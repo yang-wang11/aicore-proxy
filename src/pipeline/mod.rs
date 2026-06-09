@@ -22,6 +22,27 @@ use crate::pipeline::stages::{
     validate::Validate,
 };
 
+/// Emit the inbound and outbound debug body logs for a request, when
+/// `LOG_BODIES=true`. Outbound falls back to the inbound body when no
+/// transformation took place (Chat Completions pass-through).
+fn log_bodies(ctx: &Context, env: &RequestEnvelope, state: &PS) {
+    if !ctx.config.log_bodies {
+        return;
+    }
+    use crate::observability::body_log::redact_for_log;
+    tracing::debug!(
+        flavor = ?env.flavor,
+        body = %redact_for_log(&env.raw_body),
+        "request body (inbound, from client)"
+    );
+    let outbound = state.transformed_body.as_deref().unwrap_or(&env.raw_body);
+    tracing::debug!(
+        flavor = ?env.flavor,
+        body = %redact_for_log(outbound),
+        "request body (outbound, to SAP AI Core)"
+    );
+}
+
 #[async_trait]
 pub trait Pipeline: Send + Sync {
     async fn handle(&self, ctx: &Context, env: RequestEnvelope) -> Result<Response, Error>;
@@ -79,6 +100,7 @@ impl Pipeline for OpenAiChatPipeline {
         let mut state = PS::default();
         Validate.run(ctx, &env, &mut state).await?;
         MapAndResolve.run(ctx, &env, &mut state).await?;
+        log_bodies(ctx, &env, &state);
         let mut resp = if state.stream {
             forward_streaming(ctx, &env, &mut state).await?
         } else {
@@ -99,6 +121,7 @@ impl Pipeline for AnthropicMessagesPipeline {
         Validate.run(ctx, &env, &mut state).await?;
         MapAndResolve.run(ctx, &env, &mut state).await?;
         TransformRequest.run(ctx, &env, &mut state).await?;
+        log_bodies(ctx, &env, &state);
         let mut resp = if state.stream {
             forward_streaming(ctx, &env, &mut state).await?
         } else {
@@ -149,6 +172,7 @@ impl Pipeline for OpenAiResponsesPipeline {
         Validate.run(ctx, &env, &mut state).await?;
         MapAndResolve.run(ctx, &env, &mut state).await?;
         TransformRequest.run(ctx, &env, &mut state).await?;
+        log_bodies(ctx, &env, &state);
         let mut resp = if state.stream {
             forward_streaming(ctx, &env, &mut state).await?
         } else {

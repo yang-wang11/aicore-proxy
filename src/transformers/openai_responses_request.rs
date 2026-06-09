@@ -31,10 +31,7 @@ pub fn transform(body: &[u8]) -> Result<Bytes, TransformError> {
         Some(Value::Array(_)) => "array",
         Some(Value::Object(_)) => "object",
     };
-    let body_preview = truncate_for_log(
-        std::str::from_utf8(body).unwrap_or("<non-utf8>"),
-        512,
-    );
+    let body_preview = truncate_for_log(std::str::from_utf8(body).unwrap_or("<non-utf8>"), 512);
     tracing::debug!(
         target: "aicore_proxy::responses_diag",
         input_kind,

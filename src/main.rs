@@ -1,5 +1,6 @@
 use aicore_proxy::config::Config;
 use aicore_proxy::context::Context;
+use aicore_proxy::env_loader;
 use aicore_proxy::routing::build_router;
 use std::net::SocketAddr;
 use std::process::ExitCode;
@@ -12,9 +13,13 @@ use tracing_subscriber::EnvFilter;
 const EX_CONFIG: u8 = 78;
 
 fn main() -> ExitCode {
-    // Load .env if present (CWD). Errors here are non-fatal — env vars set
-    // directly (Docker / K8s) will still work.
-    let _ = dotenvy::dotenv();
+    // Load `.env` BEFORE init_tracing so LOG_LEVEL/LOG_FORMAT from `.env`
+    // actually shape the tracing subscriber. Trade-off: the loader's own
+    // INFO/WARN diagnostics are dropped (no subscriber yet) — acceptable,
+    // because misreading the user's LOG_LEVEL is the bigger footgun.
+    //
+    // See `env_loader` for the full precedence rules (shell wins over .env).
+    env_loader::load_env();
 
     init_tracing();
 
@@ -29,6 +34,14 @@ fn main() -> ExitCode {
     if cfg.api_keys.is_empty() {
         error!("API_KEYS pool is empty — refusing to start");
         return ExitCode::from(EX_CONFIG);
+    }
+
+    if cfg.log_bodies {
+        tracing::warn!(
+            "LOG_BODIES=on — request bodies will be emitted at debug level. \
+             Credentials are redacted, but message content may be sensitive. \
+             DO NOT enable this in production."
+        );
     }
 
     let runtime = tokio::runtime::Builder::new_multi_thread()

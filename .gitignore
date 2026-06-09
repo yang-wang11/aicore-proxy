@@ -6,3 +6,4 @@
 .DS_Store
 .omc
 docs/*
+.github/workflows/
